@@ -550,9 +550,13 @@ def allocate_number_for_user(
                     svc_where.append("LOWER(country_name) = LOWER(?)")
                     svc_params.append(country)
                 if rng:
-                    digits = re.sub(r"[^\d+]", "", rng).lstrip("+")
-                    svc_where.append("REPLACE(range_prefix, '+', '') LIKE ?")
-                    svc_params.append(digits + "%")
+                    if re.search(r"[A-Za-z]", rng):
+                        svc_where.append("LOWER(range_prefix) LIKE LOWER(?)")
+                        svc_params.append(rng.strip() + "%")
+                    else:
+                        digits = re.sub(r"[^\d+]", "", rng).lstrip("+")
+                        svc_where.append("REPLACE(range_prefix, '+', '') LIKE ?")
+                        svc_params.append(digits + "%")
                 matched_pids: List[int] = []
                 matched_rng_by_panel: Dict[int, str] = {}
                 if svc_where:

@@ -18,7 +18,7 @@ from .db import (
 )
 from .routes_public import allocate_number_for_user
 from .ui import esc, money, render_shell
-from .worker import poll_active_panels_now, sync_panel_ranges
+from .worker import _panel_liveaccess_endpoint, poll_active_panels_now, sync_panel_ranges
 
 
 USER_NAV = [
@@ -1122,21 +1122,25 @@ def handle_user_api(user, path: str, query: Dict[str, List[str]], body_bytes: by
         })
 
     if path == "/api/liveaccess.php":
-        # Auto-sync active panels that have liveaccess_url and no local services yet
+        # Auto-sync active panels that have liveaccess/base URL and no local services yet
         conn = get_conn()
         try:
-            panels_need_sync = conn.execute(
-                """
-                SELECT * FROM panels
-                WHERE status = 'on' AND liveaccess_url != ''
-                AND id NOT IN (SELECT DISTINCT panel_id FROM panel_services)
-                """
-            ).fetchall()
+            panels_need_sync = [
+                dict(p)
+                for p in conn.execute(
+                    """
+                    SELECT * FROM panels
+                    WHERE status = 'on'
+                    AND id NOT IN (SELECT DISTINCT panel_id FROM panel_services)
+                    """
+                ).fetchall()
+                if _panel_liveaccess_endpoint(dict(p))
+            ]
         finally:
             conn.close()
         for p in panels_need_sync:
             try:
-                sync_panel_ranges(dict(p))
+                sync_panel_ranges(p)
             except Exception:
                 pass
 
@@ -1263,13 +1267,13 @@ def handle_user_api(user, path: str, query: Dict[str, List[str]], body_bytes: by
                 FROM sms_feed f
                 LEFT JOIN panels p ON p.id = f.panel_id
                 WHERE f.created_at >= ?
-                  AND (f.panel_id IS NULL OR p.console_feed = 1)
+                  AND (f.panel_id IS NULL OR p.console_feed IN (1, 2))
                 ORDER BY f.id DESC LIMIT 100
                 """,
                 (since_ts,),
             ).fetchall()
             active_panels = conn.execute(
-                "SELECT id, name, type, total_new, last_error, last_poll_at FROM panels WHERE status = 'on' AND console_feed = 1 ORDER BY id ASC"
+                "SELECT id, name, type, total_new, last_error, last_poll_at FROM panels WHERE status = 'on' AND console_feed IN (1, 2) ORDER BY id ASC"
             ).fetchall()
         finally:
             conn.close()

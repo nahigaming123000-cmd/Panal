@@ -24,6 +24,9 @@ from .db import (
 )
 from .ui import esc, money, render_shell
 from .worker import (
+    PANEL_TYPES,
+    _panel_liveaccess_endpoint,
+    canonical_panel_type,
     poll_single_panel,
     seen_cache_size,
     sync_panel_ranges,
@@ -378,28 +381,46 @@ def handle_admin(
 
                 elif path == "/admin/panels":
                     if action == "add_panel":
+                        ptype = canonical_panel_type(form.get("type") or "VoltX Panel")
+                        raw_status = (form.get("status") or "on").strip().lower()
+                        p_status = "on" if raw_status == "on" else "paused"
+                        con_mode = _safe_int(form.get("console_feed"), 1)
+                        if con_mode not in (0, 1, 2):
+                            con_mode = 1
+                        poll_sec = max(0, _safe_int(form.get("poll_interval"), 0))
+                        base_u = (form.get("base_url") or "").strip()
+                        if ptype == "Nexa Panel" and not base_u:
+                            base_u = (form.get("nexa_base_url") or "").strip()
+                        api_k = (form.get("api_key") or "").strip()
+                        nexa_k = (form.get("nexa_key") or "").strip()
+                        if ptype == "Nexa Panel" and nexa_k and not api_k:
+                            api_k = nexa_k
+                        rec_lim = max(0, _safe_int(form.get("records"), 50)) or 50
+
                         cur = conn.execute(
                             """
                             INSERT INTO panels
                             (name, type, status, console_feed, poll_interval, base_url, api_key, token,
-                             liveaccess_url, login_url, username, password, full_api_url,
+                             liveaccess_url, login_url, username, password, nexa_key, full_api_url,
                              getnum_url, getmsg_url, msg_link, traffic_url,
                              slvn_tag, slvn_service, slvn_country,
                              num_col_name, msg_col_name, records, created_at)
-                            VALUES (?, ?, 'on', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 (form.get("name") or "New Panel").strip(),
-                                (form.get("type") or "api").strip(),
-                                1 if form.get("console_feed") == "1" else 0,
-                                max(2, _safe_int(form.get("poll_interval"), 5)),
-                                (form.get("base_url") or "").strip(),
-                                (form.get("api_key") or "").strip(),
+                                ptype,
+                                p_status,
+                                con_mode,
+                                poll_sec,
+                                base_u,
+                                api_k,
                                 (form.get("token") or "").strip(),
                                 (form.get("liveaccess_url") or "").strip(),
                                 (form.get("login_url") or "").strip(),
                                 (form.get("username") or "").strip(),
                                 (form.get("password") or "").strip(),
+                                nexa_k,
                                 (form.get("full_api_url") or "").strip(),
                                 (form.get("getnum_url") or "").strip(),
                                 (form.get("getmsg_url") or "").strip(),
@@ -410,7 +431,7 @@ def handle_admin(
                                 (form.get("slvn_country") or "").strip(),
                                 (form.get("num_col_name") or "number").strip(),
                                 (form.get("msg_col_name") or "sms").strip(),
-                                max(1, _safe_int(form.get("records"), 50)),
+                                rec_lim,
                                 now,
                             ),
                         )
@@ -419,24 +440,25 @@ def handle_admin(
                         new_p = conn.execute("SELECT * FROM panels WHERE id=?", (new_pid,)).fetchone()
                         if new_p:
                             pdict = dict(new_p)
-                            threading.Thread(target=poll_single_panel, args=(pdict,), daemon=True).start()
-                            if pdict.get("liveaccess_url"):
-                                threading.Thread(target=sync_panel_ranges, args=(pdict,), daemon=True).start()
+                            if p_status == "on":
+                                threading.Thread(target=poll_single_panel, args=(pdict,), daemon=True).start()
+                                if _panel_liveaccess_endpoint(pdict):
+                                    threading.Thread(target=sync_panel_ranges, args=(pdict,), daemon=True).start()
                         return 302, {"Location": "/admin/panels?msg=" + urllib.parse.quote("Panel added and live console sync started.")}, ""
                     elif action == "toggle_panel":
-                        pid = int(form.get("panel_id") or 0)
+                        pid = _safe_int(form.get("panel_id"), 0)
                         r = conn.execute("SELECT status FROM panels WHERE id=?", (pid,)).fetchone()
                         if r:
                             conn.execute("UPDATE panels SET status=? WHERE id=?", ("paused" if r["status"] == "on" else "on", pid))
                             conn.commit()
                         return 302, {"Location": "/admin/panels?msg=" + urllib.parse.quote("Panel toggled.")}, ""
                     elif action == "delete_panel":
-                        pid = int(form.get("panel_id") or 0)
+                        pid = _safe_int(form.get("panel_id"), 0)
                         conn.execute("DELETE FROM panels WHERE id=?", (pid,))
                         conn.commit()
                         return 302, {"Location": "/admin/panels?msg=" + urllib.parse.quote("Panel deleted.")}, ""
-                    elif action == "poll_now":
-                        pid = int(form.get("panel_id") or 0)
+                    elif action in ("poll_now", "test_panel"):
+                        pid = _safe_int(form.get("panel_id"), 0)
                         p = conn.execute("SELECT * FROM panels WHERE id=?", (pid,)).fetchone()
                         if p:
                             res = poll_single_panel(dict(p))
@@ -444,30 +466,49 @@ def handle_admin(
                             return 302, {"Location": "/admin/panels?msg=" + urllib.parse.quote(note)}, ""
 
                 elif path.startswith("/admin/panels/"):
-                    pid = int(path.rsplit("/", 1)[-1])
+                    pid = _safe_int(path.rsplit("/", 1)[-1], 0)
+                    existing_p = conn.execute("SELECT * FROM panels WHERE id=?", (pid,)).fetchone()
+                    if not existing_p:
+                        return 302, {"Location": "/admin/panels?err=Panel+not+found"}, ""
                     if action == "save_panel":
+                        ptype = canonical_panel_type(form.get("type") or existing_p["type"])
+                        raw_status = (form.get("status") or "on").strip().lower()
+                        p_status = "on" if raw_status == "on" else "paused"
+                        con_mode = _safe_int(form.get("console_feed"), 1)
+                        if con_mode not in (0, 1, 2):
+                            con_mode = 1
+                        poll_sec = max(0, _safe_int(form.get("poll_interval"), 0))
+                        # Keep existing secrets if blank
+                        new_api_key = (form.get("api_key") or "").strip() or existing_p["api_key"]
+                        new_password = (form.get("password") or "").strip() or existing_p["password"]
+                        new_nexa_key = (form.get("nexa_key") or "").strip() or existing_p["nexa_key"]
+                        new_token = (form.get("token") or "").strip() or existing_p["token"]
+                        rec_lim = max(0, _safe_int(form.get("records"), int(existing_p["records"] or 50))) or 50
                         conn.execute(
                             """
                             UPDATE panels SET name=?, type=?, status=?, poll_interval=?, console_feed=?,
-                            base_url=?, api_key=?, liveaccess_url=?, login_url=?, username=?, password=?,
-                            token=?, full_api_url=?, getnum_url=?, getmsg_url=?, traffic_url=?,
+                            base_url=?, api_key=?, liveaccess_url=?, login_url=?, msg_link=?, username=?, password=?,
+                            nexa_key=?, api_url=?, token=?, full_api_url=?, getnum_url=?, getmsg_url=?, traffic_url=?,
                             slvn_tag=?, slvn_service=?, slvn_country=?, records=?,
                             num_col_name=?, num_col_idx=?, msg_col_name=?, msg_col_idx=?
                             WHERE id=?
                             """,
                             (
-                                (form.get("name") or "").strip(),
-                                (form.get("type") or "api").strip(),
-                                (form.get("status") or "on").strip(),
-                                max(2, int(form.get("poll_interval") or 5)),
-                                1 if form.get("console_feed") == "1" else 0,
+                                (form.get("name") or existing_p["name"]).strip(),
+                                ptype,
+                                p_status,
+                                poll_sec,
+                                con_mode,
                                 (form.get("base_url") or "").strip(),
-                                (form.get("api_key") or "").strip(),
+                                new_api_key,
                                 (form.get("liveaccess_url") or "").strip(),
                                 (form.get("login_url") or "").strip(),
+                                (form.get("msg_link") or "").strip(),
                                 (form.get("username") or "").strip(),
-                                (form.get("password") or "").strip(),
-                                (form.get("token") or "").strip(),
+                                new_password,
+                                new_nexa_key,
+                                (form.get("api_url") or "").strip(),
+                                new_token,
                                 (form.get("full_api_url") or "").strip(),
                                 (form.get("getnum_url") or "").strip(),
                                 (form.get("getmsg_url") or "").strip(),
@@ -475,11 +516,11 @@ def handle_admin(
                                 (form.get("slvn_tag") or "").strip(),
                                 (form.get("slvn_service") or "").strip(),
                                 (form.get("slvn_country") or "").strip(),
-                                max(1, int(form.get("records") or 50)),
+                                rec_lim,
                                 (form.get("num_col_name") or "number").strip(),
-                                int(form.get("num_col_idx") or 0),
+                                _safe_int(form.get("num_col_idx"), 0),
                                 (form.get("msg_col_name") or "sms").strip(),
-                                int(form.get("msg_col_idx") or 1),
+                                _safe_int(form.get("msg_col_idx"), 1),
                                 pid,
                             ),
                         )
@@ -497,24 +538,20 @@ def handle_admin(
                             conn.commit()
                         return 302, {"Location": f"/admin/panels/{pid}?msg=" + urllib.parse.quote("Service tree entry added.")}, ""
                     elif action == "delete_service_row":
-                        sid = int(form.get("service_row_id") or 0)
+                        sid = _safe_int(form.get("service_row_id"), 0)
                         conn.execute("DELETE FROM panel_services WHERE id=? AND panel_id=?", (sid, pid))
                         conn.commit()
                         return 302, {"Location": f"/admin/panels/{pid}?msg=" + urllib.parse.quote("Service entry removed.")}, ""
                     elif action == "sync_ranges":
-                        p = conn.execute("SELECT * FROM panels WHERE id=?", (pid,)).fetchone()
-                        if p:
-                            res = sync_panel_ranges(dict(p))
-                            return 302, {"Location": f"/admin/panels/{pid}?msg=" + urllib.parse.quote(res["message"])}, ""
-                    elif action in ("test_conn", "test_pipeline", "test_getnum"):
-                        p = conn.execute("SELECT * FROM panels WHERE id=?", (pid,)).fetchone()
-                        if p:
-                            res = (
-                                test_panel_connection(dict(p)) if action == "test_conn"
-                                else test_otp_pipeline(dict(p)) if action == "test_pipeline"
-                                else test_panel_getnum(dict(p))
-                            )
-                            return 302, {"Location": f"/admin/panels/{pid}?msg=" + urllib.parse.quote(res["message"])}, ""
+                        res = sync_panel_ranges(dict(existing_p))
+                        return 302, {"Location": f"/admin/panels/{pid}?msg=" + urllib.parse.quote(res["message"])}, ""
+                    elif action in ("test_conn", "test_panel", "test_pipeline", "test_getnum"):
+                        res = (
+                            test_panel_connection(dict(existing_p)) if action in ("test_conn", "test_panel")
+                            else test_otp_pipeline(dict(existing_p)) if action == "test_pipeline"
+                            else test_panel_getnum(dict(existing_p))
+                        )
+                        return 302, {"Location": f"/admin/panels/{pid}?msg=" + urllib.parse.quote(res["message"])}, ""
 
                 elif path == "/admin/test":
                     pid = int(form.get("panel_id") or 0)
@@ -991,19 +1028,37 @@ def handle_admin(
             if path == "/admin/panels":
                 panels = conn.execute("SELECT * FROM panels ORDER BY id DESC").fetchall()
                 on_cnt = sum(1 for p in panels if p["status"] == "on")
-                p_rows = "".join(
-                    f"<tr><td><strong>{esc(p['name'])}</strong><div class='card-sub'>#{p['id']} &middot; {esc(p['type'])}</div></td>"
-                    f"<td class='mono' style='font-size:12px;'>{esc(p['base_url'] or p['api_url'] or p['getmsg_url'] or '-')}</td>"
-                    f"<td><span class='badge {'badge-ok' if p['status']=='on' else 'badge-warn'}'>{esc(p['status']).upper()}</span></td>"
-                    f"<td class='mono' style='font-size:12px;'>{p['last_records_count']} rec &middot; {p['total_fetched']} fetched &middot; {p['total_new']} new{(' · '+esc(p['last_error'])) if p['last_error'] else ''}</td>"
-                    f"<td><div style='display:flex;gap:6px;flex-wrap:wrap;'>"
-                    f"<a href='/admin/panels/{p['id']}' class='btn btn-sm btn-primary'>Configure</a>"
-                    f"<form method='POST' action='/admin/panels'><input type='hidden' name='action' value='poll_now'/><input type='hidden' name='panel_id' value='{p['id']}'/><button class='btn btn-sm'>Poll</button></form>"
-                    f"<form method='POST' action='/admin/panels'><input type='hidden' name='action' value='toggle_panel'/><input type='hidden' name='panel_id' value='{p['id']}'/><button class='btn btn-sm btn-warn'>{'Pause' if p['status']=='on' else 'Resume'}</button></form>"
-                    f"<form method='POST' action='/admin/panels'><input type='hidden' name='action' value='delete_panel'/><input type='hidden' name='panel_id' value='{p['id']}'/><button class='btn btn-sm btn-danger'>Delete</button></form>"
-                    f"</div></td></tr>"
-                    for p in panels
-                ) or "<tr><td colspan='5' style='text-align:center;color:var(--muted);padding:20px;'>No panels connected yet.</td></tr>"
+                p_rows_list = []
+                for p in panels:
+                    canon_t = canonical_panel_type(p["type"])
+                    con_val = int(p["console_feed"] if p["console_feed"] is not None else 1)
+                    con_label = "Console ON" if con_val == 1 else ("Console Only" if con_val == 2 else "Console OFF")
+                    ep_disp = str(p["base_url"] or p["api_url"] or p["msg_link"] or p["getmsg_url"] or "-")
+                    if len(ep_disp) > 42:
+                        ep_disp = ep_disp[:39] + "..."
+                    ago_s = f"{max(0, now - int(p['last_poll_at']))}s ago" if p["last_poll_at"] else "never"
+                    dur_s = f"{float(p['last_poll_duration'] or 0):.2f}s"
+                    err_part = f" &middot; <span style='color:#f87171;'>{esc(p['last_error'])}</span>" if p["last_error"] else ""
+                    p_rows_list.append(
+                        f"<tr>"
+                        f"<td><strong>{esc(p['name'])}</strong><div class='card-sub mono'>#{p['id']} &middot; {'Thread LIVE' if p['status']=='on' else 'PAUSED'}</div></td>"
+                        f"<td><span class='badge badge-info'>{esc(canon_t)}</span><div class='card-sub'>{con_label}</div></td>"
+                        f"<td class='mono' style='font-size:12px;'>{esc(ep_disp)}</td>"
+                        f"<td><span class='badge {'badge-ok' if p['status']=='on' else 'badge-warn'}'>{'ON' if p['status']=='on' else 'OFF'}</span></td>"
+                        f"<td style='font-size:12px;color:var(--text2);'>{ago_s} &middot; {dur_s}<div class='card-sub'>{p['last_records_count']} record(s)</div></td>"
+                        f"<td class='mono' style='font-size:12px;'>{p['total_fetched']} fetched &middot; <strong>{p['total_new']} new</strong> &middot; {p['total_dup']} dup{err_part}</td>"
+                        f"<td><div style='display:flex;gap:6px;flex-wrap:wrap;'>"
+                        f"<a href='/admin/panels/{p['id']}' class='btn btn-sm'>Configure</a>"
+                        f"<form method='POST' action='/admin/panels'><input type='hidden' name='action' value='poll_now'/><input type='hidden' name='panel_id' value='{p['id']}'/><button class='btn btn-sm btn-success'>Test</button></form>"
+                        f"<form method='POST' action='/admin/panels'><input type='hidden' name='action' value='toggle_panel'/><input type='hidden' name='panel_id' value='{p['id']}'/><button class='btn btn-sm btn-warn'>{'Pause' if p['status']=='on' else 'Resume'}</button></form>"
+                        f"<form method='POST' action='/admin/panels' onsubmit=\"return confirm('Delete panel {esc(p['name'])}?')\"><input type='hidden' name='action' value='delete_panel'/><input type='hidden' name='panel_id' value='{p['id']}'/><button class='btn btn-sm btn-danger'>Delete</button></form>"
+                        f"</div></td></tr>"
+                    )
+                p_rows = "".join(p_rows_list) or "<tr><td colspan='7' style='text-align:center;color:var(--muted);padding:20px;'>No panels connected yet.</td></tr>"
+                type_opts = "".join(
+                    f'<option value="{esc(val)}" {"selected" if val=="VoltX Panel" else ""}>{esc(lbl)}</option>'
+                    for val, lbl in PANEL_TYPES
+                )
                 content = f"""
                 {alerts}
                 <div class="stats-grid">
@@ -1012,107 +1067,381 @@ def handle_admin(
                   <div class="scard"><div class="scard-label">Pull worker</div><div class="scard-value">{'RUNNING' if CONFIG.pull_worker else 'OFF'}</div><div class="scard-sub">{CONFIG.pull_workers} worker threads</div></div>
                   <div class="scard"><div class="scard-label">OTP seen cache</div><div class="scard-value">{seen_cache_size()}</div></div>
                 </div>
-                <div class="card"><div class="card-title" style="margin-bottom:10px;">Connected panels</div><div class="table-wrap"><table><thead><tr><th>Panel</th><th>Endpoint</th><th>Status</th><th>Traffic</th><th>Actions</th></tr></thead><tbody>{p_rows}</tbody></table></div></div>
+                <div class="card">
+                  <div class="card-title" style="margin-bottom:10px;">Connected panels</div>
+                  <div class="table-wrap"><table><thead><tr><th>Panel</th><th>Type</th><th>Endpoint</th><th>Status</th><th>Last poll</th><th>Traffic</th><th>Actions</th></tr></thead><tbody>{p_rows}</tbody></table></div>
+                </div>
                 <div class="card">
                   <div class="card-header" style="margin-bottom:10px;">
                     <div>
                       <div class="card-title">Add a panel</div>
-                      <div class="card-sub">Connected panels stream their Live Console into /console and deliver live numbers when users click Get Number.</div>
+                      <div class="card-sub">Select Panel Type and enter Base URL + API key. Endpoints, headers (mauthapi / X-API-KEY), and range sync configure automatically.</div>
                     </div>
                   </div>
                   <form method="POST" action="/admin/panels">
                     <input type="hidden" name="action" value="add_panel"/>
-                    <div class="form-grid">
-                      <div class="form-group"><label class="form-label">Panel Name</label><input class="form-input" type="text" name="name" placeholder="e.g. SLVN Main" required/></div>
-                      <div class="form-group"><label class="form-label">Panel Type</label><select class="form-select" name="type"><option value="slvn">SL Virtual Number</option><option value="voltx">VoltX</option><option value="fastx">FastX</option><option value="stex">Stex</option><option value="nexa">Nexa</option><option value="autocaptcha">Auto Captcha</option><option value="api">Custom API</option></select></div>
-                      <div class="form-group"><label class="form-label">Poll Interval (s)</label><input class="form-input mono" type="number" name="poll_interval" value="5"/></div>
-                      <div class="form-group"><label class="form-label">Live Console / Get-Msg Endpoint</label><input class="form-input" type="url" name="getmsg_url" placeholder="https://.../api/sms"/></div>
-                      <div class="form-group"><label class="form-label">Get-Num API Endpoint</label><input class="form-input" type="url" name="getnum_url" placeholder="https://.../api/getnum?range={{range}}&amp;service={{service}}"/></div>
-                      <div class="form-group"><label class="form-label">LiveAccess Services URL</label><input class="form-input" type="url" name="liveaccess_url" placeholder="https://.../api/services"/></div>
-                      <div class="form-group"><label class="form-label">Base URL (Fallback)</label><input class="form-input" type="url" name="base_url" placeholder="https://..."/></div>
-                      <div class="form-group"><label class="form-label">API Key</label><input class="form-input" type="text" name="api_key"/></div>
-                      <div class="form-group"><label class="form-label">Bearer Token (Optional)</label><input class="form-input" type="text" name="token"/></div>
-                      <div class="form-group"><label class="form-label">Login URL (If cookie auth)</label><input class="form-input" type="url" name="login_url" placeholder="https://.../login"/></div>
-                      <div class="form-group"><label class="form-label">Username (If login)</label><input class="form-input" type="text" name="username"/></div>
-                      <div class="form-group"><label class="form-label">Password (If login)</label><input class="form-input" type="password" name="password"/></div>
-                      <div class="form-group"><label class="form-label">Default Service (Optional)</label><input class="form-input" type="text" name="slvn_service" placeholder="WhatsApp"/></div>
-                      <div class="form-group"><label class="form-label">Default Country (Optional)</label><input class="form-input" type="text" name="slvn_country" placeholder="Bangladesh"/></div>
-                      <div class="form-group"><label class="form-label">Number JSON/Col Field</label><input class="form-input" type="text" name="num_col_name" value="number"/></div>
-                      <div class="form-group"><label class="form-label">SMS JSON/Col Field</label><input class="form-input" type="text" name="msg_col_name" value="sms"/></div>
+                    <div class="grid-2">
+                      <div>
+                        <div class="form-group">
+                          <label class="form-label">Panel name <span style="color:var(--accent);">*</span></label>
+                          <input class="form-input" type="text" name="name" placeholder="e.g. Voltx, SLVN" required maxlength="60"/>
+                        </div>
+                        <div class="form-group">
+                          <label class="form-label">Panel type</label>
+                          <select class="form-select" name="type" id="panelType">{type_opts}</select>
+                        </div>
+                        <div id="typeGuide" style="border:1px solid var(--border);border-radius:12px;padding:11px 13px;font-size:12px;line-height:1.65;background:rgba(255,255,255,.035);margin-bottom:13px;"></div>
+                        <div class="form-group">
+                          <label class="form-label">Status</label>
+                          <select class="form-select" name="status">
+                            <option value="on" selected>ON &mdash; actively polled</option>
+                            <option value="paused">OFF &mdash; paused</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div>
+                        <div class="form-group" data-for="api">
+                          <label class="form-label">Base URL <span style="color:var(--accent);">*</span></label>
+                          <input class="form-input mono" type="url" name="base_url" placeholder="https://panel.example.com" data-req="api"/>
+                        </div>
+                        <div class="form-group" data-for="api">
+                          <label class="form-label">API key / token <span style="color:var(--accent);">*</span></label>
+                          <input class="form-input mono" type="password" name="api_key" autocomplete="new-password" placeholder="Enter API key (stored server-side)" data-req="api"/>
+                        </div>
+                        <div class="form-group" data-for="api">
+                          <label class="form-label">Live Access URL <span class="card-sub">(optional &mdash; auto range sync)</span></label>
+                          <input class="form-input mono" type="text" name="liveaccess_url" placeholder="blank = {{base_url}}/liveaccess"/>
+                          <small class="card-sub">Automatically imports service + country + range from /liveaccess (VoltX / Stex / SLVN)</small>
+                        </div>
+
+                        <div class="form-group" data-for="captcha" style="display:none;">
+                          <label class="form-label">Login URL <span style="color:var(--accent);">*</span></label>
+                          <input class="form-input mono" type="url" name="login_url" placeholder="https://panel.example.com/login" data-req="captcha"/>
+                        </div>
+                        <div class="form-group" data-for="captcha" style="display:none;">
+                          <label class="form-label">CDR / message page URL <span style="color:var(--accent);">*</span></label>
+                          <input class="form-input mono" type="url" name="msg_link" placeholder="https://panel.example.com/cdr.php" data-req="captcha"/>
+                        </div>
+                        <div class="form-group" data-for="captcha" style="display:none;">
+                          <label class="form-label">Login username / password</label>
+                          <div style="display:flex;gap:8px;">
+                            <input class="form-input" type="text" name="username" placeholder="username"/>
+                            <input class="form-input" type="password" name="password" placeholder="password"/>
+                          </div>
+                        </div>
+
+                        <div class="form-group" data-for="nexa" style="display:none;">
+                          <label class="form-label">Nexa API key <span style="color:var(--accent);">*</span></label>
+                          <input class="form-input mono" type="password" name="nexa_key" placeholder="X-API-Key" data-req="nexa"/>
+                        </div>
+                        <div class="form-group" data-for="nexa" style="display:none;">
+                          <label class="form-label">Nexa Base URL <span class="card-sub">(optional)</span></label>
+                          <input class="form-input mono" type="url" name="nexa_base_url" placeholder="https://api.nexa-otp.com"/>
+                        </div>
+
+                        <div class="form-group" data-for="slvn" style="display:none;">
+                          <label class="form-label">Default batch tag <span class="card-sub">(optional)</span></label>
+                          <input class="form-input mono" type="text" name="slvn_tag" placeholder="SLVN-ETH-3"/>
+                        </div>
+                        <div class="form-group" data-for="slvn" style="display:none;">
+                          <label class="form-label">Default service <span class="card-sub">(optional)</span></label>
+                          <input class="form-input" type="text" name="slvn_service" placeholder="Facebook"/>
+                        </div>
+                        <div class="form-group" data-for="slvn" style="display:none;">
+                          <label class="form-label">Default country <span class="card-sub">(optional)</span></label>
+                          <input class="form-input" type="text" name="slvn_country" placeholder="Ethiopia or ET"/>
+                        </div>
+
+                        <div class="form-group" data-for="apipanel" style="display:none;">
+                          <label class="form-label">API URL (SMS list endpoint) <span style="color:var(--accent);">*</span></label>
+                          <input class="form-input mono" type="text" name="api_url" placeholder="https://site.com/api/getSms?token={{token}}" data-req="apipanel"/>
+                        </div>
+                        <div class="form-group" data-for="apipanel" style="display:none;">
+                          <label class="form-label">API Token / Key <span class="card-sub">(optional)</span></label>
+                          <input class="form-input mono" type="text" name="token" placeholder="Leave blank if token is already in API URL"/>
+                        </div>
+                        <div class="form-group" data-for="apipanel" style="display:none;">
+                          <label class="form-label">Full API URL <span class="card-sub">(optional)</span></label>
+                          <input class="form-input mono" type="text" name="full_api_url" placeholder="https://site.com/api?key=xxx&amp;start=0"/>
+                        </div>
+                        <div class="form-group" data-for="apipanel" style="display:none;">
+                          <label class="form-label">Records limit <span class="card-sub">(optional)</span></label>
+                          <input class="form-input mono" type="number" min="0" value="50" name="records"/>
+                        </div>
+
+                        <div class="form-group" data-for="console">
+                          <label class="form-label">Panel console feed</label>
+                          <select class="form-select" name="console_feed" id="panelConsoleMode">
+                            <option value="1" selected>ON &mdash; OTP + panel console both (auto OTP dedupe)</option>
+                            <option value="2">Console Only &mdash; stream panel console SMS to website /console</option>
+                            <option value="0">OFF &mdash; do not mirror panel console SMS</option>
+                          </select>
+                        </div>
+                      </div>
                     </div>
-                    <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:12px;"><input type="checkbox" name="console_feed" value="1" checked/> Mirror live SMS into Website Console (/console)</label>
-                    <button type="submit" class="btn btn-primary">Add panel</button>
+                    <details style="margin-top:6px;border:1px solid var(--border);border-radius:11px;padding:10px 14px;background:rgba(255,255,255,.02);">
+                      <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--text2);">Advanced &mdash; custom endpoints (optional)</summary>
+                      <div class="grid-2" style="margin-top:12px;">
+                        <div>
+                          <div class="form-group"><label class="form-label">getnum URL</label><input class="form-input mono" name="getnum_url" placeholder="auto from Base URL &amp; Type"/></div>
+                          <div class="form-group"><label class="form-label">getmsg / OTP URL</label><input class="form-input mono" name="getmsg_url" placeholder="auto from Base URL &amp; Type"/></div>
+                        </div>
+                        <div>
+                          <div class="form-group"><label class="form-label">traffic / console URL</label><input class="form-input mono" name="traffic_url" placeholder="auto: {{base_url}}/console"/></div>
+                          <div class="form-group"><label class="form-label">Poll interval override (sec, 0 = global default)</label><input class="form-input mono" type="number" min="0" max="300" name="poll_interval" value="0"/></div>
+                        </div>
+                      </div>
+                    </details>
+                    <div style="margin-top:14px;">
+                      <button type="submit" class="btn btn-primary" style="width:100%;">Add panel</button>
+                    </div>
                   </form>
-                </div>"""
+                </div>""" + r"""
+                <script>
+                (function(){
+                  var GUIDE = {
+                    "Manual Panel": {
+                      tagline: "Local number stock uploaded manually (no API)",
+                      needs: [],
+                      tip: "Use Dashboard -> Numbers & Stock to upload numbers for this panel."
+                    },
+                    "VoltX Panel": {
+                      tagline: "VoltX-style JSON API (mauthapi header)",
+                      needs: [["Base URL", "Panel root URL — e.g. https://volt-x.com/api"], ["API key", "VoltX API key (sent in mauthapi header)"]],
+                      tip: "GET /getnum, /success-otp, /console & /liveaccess are derived automatically from Base URL."
+                    },
+                    "VoltX SMS API": {
+                      tagline: "VoltX public SMS API (@public/api routes, mauthapi header)",
+                      needs: [["Base URL", "Provider API root — e.g. https://api.2oo9.cloud/<id>/<name>/@public/api"], ["API key", "Stored server-side and sent as the mauthapi request header"]],
+                      tip: "POST /getnum, /success-otp, /console & /liveaccess are derived automatically."
+                    },
+                    "FastX Panel": {
+                      tagline: "FastX API (X-API-Key header)",
+                      needs: [["Base URL", "e.g. https://api.fastx-otp.com"], ["API key", "FastX panel API key (X-API-Key header)"]],
+                      tip: "POST /api/getnum & /api/sms are derived automatically; X/ prefixes are stripped."
+                    },
+                    "Stex Panel": {
+                      tagline: "Stex API (VoltX-compatible, mauthapi header)",
+                      needs: [["Base URL", "e.g. https://api.2oo9.cloud/<token>/@public/api"], ["API key", "Stex panel API key"]],
+                      tip: "Enter the full @public/api root in Base URL."
+                    },
+                    "API Panel": {
+                      tagline: "Generic JSON or HTML API (api_url + optional token)",
+                      needs: [["API URL", "SMS list endpoint — with or without {token} placeholder"]],
+                      tip: "Supports URL + token, {token} placeholder, or full pre-authenticated URL."
+                    },
+                    "Auto Captcha Panel": {
+                      tagline: "Login + math captcha solver + HTML table scrape",
+                      needs: [["Login URL", "e.g. https://panel.com/login.php"], ["CDR / message page URL", "Page containing SMS table after login"]],
+                      tip: "Adjust column names/indices in Configure -> Advanced if needed."
+                    },
+                    "Nexa Panel": {
+                      tagline: "Nexa global listener (sms/latest + console/logs)",
+                      needs: [["Nexa API key", "X-API-Key from Nexa dashboard"]],
+                      tip: "Starts polling live console & OTPs immediately with your Nexa key."
+                    },
+                    "SL Virtual Number": {
+                      tagline: "SL Virtual Number developer API (X-API-KEY header)",
+                      needs: [["Base URL", "https://slvirtualnumber.com"], ["API key", "SLVN developer key (X-API-KEY header)"]],
+                      tip: "POST /api/v1/developer/rent, /otp-monitor & /available-services work automatically."
+                    }
+                  };
+                  var sel = document.getElementById('panelType');
+                  var conSel = document.getElementById('panelConsoleMode');
+                  var box = document.getElementById('typeGuide');
+                  function sync(){
+                    var t = sel.value;
+                    var cap = (t === 'Auto Captcha Panel');
+                    var nex = (t === 'Nexa Panel');
+                    var api = (t === 'API Panel');
+                    var slvn = (t === 'SL Virtual Number');
+                    var man = (t === 'Manual Panel');
+                    var conOnly = conSel && conSel.value === '2';
+                    document.querySelectorAll('[data-for="api"]').forEach(function(e){ e.style.display = (cap||nex||api||man) ? 'none' : 'block'; });
+                    document.querySelectorAll('[data-for="console"]').forEach(function(e){ e.style.display = (man||cap) ? 'none' : 'block'; });
+                    document.querySelectorAll('[data-for="captcha"]').forEach(function(e){ e.style.display = cap ? 'block' : 'none'; });
+                    document.querySelectorAll('[data-for="nexa"]').forEach(function(e){ e.style.display = nex ? 'block' : 'none'; });
+                    document.querySelectorAll('[data-for="apipanel"]').forEach(function(e){ e.style.display = api ? 'block' : 'none'; });
+                    document.querySelectorAll('[data-for="slvn"]').forEach(function(e){ e.style.display = slvn ? 'block' : 'none'; });
+                    document.querySelectorAll('[data-req]').forEach(function(inp){
+                      var need = inp.dataset.req;
+                      var active = (need==='api' && !cap && !nex && !api && !man) || (need==='captcha' && cap) || (need==='nexa' && nex) || (need==='apipanel' && api);
+                      if(conOnly && inp.name === 'api_key' && (t==='VoltX Panel'||t==='VoltX SMS API'||t==='FastX Panel'||t==='Stex Panel')){ active = false; }
+                      inp.required = !!active;
+                    });
+                    var g = GUIDE[t] || {};
+                    var needs = (g.needs || []).map(function(n){ return '<b>'+n[0]+'</b> &mdash; '+n[1]; }).join('<br>');
+                    box.innerHTML = '<b style="color:var(--accent);">'+t+'</b> &middot; '+(g.tagline||'')
+                      + (needs ? '<div style="margin-top:6px;color:var(--text2);">Required:<br>'+needs+'</div>' : '<div style="margin-top:6px;color:var(--text2);">No API credentials required.</div>')
+                      + (g.tip ? '<div style="margin-top:6px;color:var(--muted);">Tip: '+g.tip+'</div>' : '');
+                  }
+                  sel.addEventListener('change', sync);
+                  if(conSel) conSel.addEventListener('change', sync);
+                  sync();
+                })();
+                </script>"""
                 return 200, {"Content-Type": "text/html; charset=utf-8"}, _admin_shell(user, s, "Panel Management", "VoltX, FastX, Stex, API, Auto Captcha, Nexa & SL Virtual Number.", "/admin/panels", content)
 
             if path.startswith("/admin/panels/"):
-                pid = int(path.rsplit("/", 1)[-1])
+                pid = _safe_int(path.rsplit("/", 1)[-1], 0)
                 p = conn.execute("SELECT * FROM panels WHERE id=?", (pid,)).fetchone()
                 if not p:
                     return 302, {"Location": "/admin/panels?err=Panel+not+found"}, ""
+                cur_type = canonical_panel_type(p["type"])
+                cur_con = int(p["console_feed"] if p["console_feed"] is not None else 1)
                 svcs = conn.execute("SELECT * FROM panel_services WHERE panel_id=? ORDER BY service_name, country_name", (pid,)).fetchall()
                 svc_rows = "".join(
                     f"<tr><td><strong>{esc(sv['service_name'])}</strong></td><td>{esc(sv['country_name'])}</td><td class='mono'>{esc(sv['range_prefix'])}</td>"
                     f"<td><form method='POST' action='/admin/panels/{pid}'><input type='hidden' name='action' value='delete_service_row'/><input type='hidden' name='service_row_id' value='{sv['id']}'/><button class='btn btn-sm btn-danger'>Remove</button></form></td></tr>"
                     for sv in svcs
-                ) or "<tr><td colspan='4' style='color:var(--muted);'>No service/country/range configured yet.</td></tr>"
+                ) or "<tr><td colspan='4' style='color:var(--muted);'>No service/country/range configured yet. Click Sync ranges above or add manually below.</td></tr>"
+
+                type_opts_cfg = "".join(
+                    f'<option value="{esc(val)}" {"selected" if val==cur_type else ""}>{esc(lbl)}</option>'
+                    for val, lbl in PANEL_TYPES
+                )
+                has_cred = bool(p["base_url"] or p["api_url"] or p["login_url"] or p["nexa_key"] or cur_type == "Manual Panel")
+                has_svc = len(svcs) > 0
+                has_test_pass = (int(p["total_fetched"] or 0) > 0) or (not p["last_error"] and bool(p["last_poll_at"]))
+                is_on = (p["status"] == "on")
+                steps_done = sum([1 if has_cred else 0, 1 if has_svc else 0, 1 if has_svc else 0, 1 if has_svc else 0, 1 if has_test_pass else 0, 1 if is_on else 0])
+                pct_done = int(round((steps_done / 6.0) * 100))
+
+                def _chk(label: str, done: bool) -> str:
+                    b = "<span class='badge badge-ok'>DONE</span>" if done else "<span class='badge badge-warn'>PENDING</span>"
+                    return f"<div style='display:flex;justify-content:space-between;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);'><span>{label}</span>{b}</div>"
+
                 content = f"""
                 {alerts}
                 <div class="card">
                   <div class="card-header">
-                    <div class="card-title">{esc(p['name'])} (#{pid})</div>
+                    <div>
+                      <div class="card-title">{esc(p['name'])} (#{pid})</div>
+                      <div class="card-sub">{esc(cur_type)} &middot; <span class="mono">{esc(p['base_url'] or p['api_url'] or p['login_url'] or 'Local')}</span></div>
+                    </div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                      <form method="POST" action="/admin/panels/{pid}"><input type="hidden" name="action" value="test_conn"/><button class="btn btn-sm">Test Connection</button></form>
-                      <form method="POST" action="/admin/panels/{pid}"><input type="hidden" name="action" value="test_pipeline"/><button class="btn btn-sm">OTP Pipeline Test</button></form>
+                      <form method="POST" action="/admin/panels/{pid}"><input type="hidden" name="action" value="test_conn"/><button class="btn btn-sm btn-success">Test Connection</button></form>
                       <form method="POST" action="/admin/panels/{pid}"><input type="hidden" name="action" value="test_getnum"/><button class="btn btn-sm">Get-Num Test</button></form>
                       <form method="POST" action="/admin/panels/{pid}"><input type="hidden" name="action" value="sync_ranges"/><button class="btn btn-sm btn-primary">Sync ranges</button></form>
+                      <a href="/admin/feed" class="btn btn-sm">SMS Feed</a>
+                      <a href="/admin/panels" class="btn btn-sm">&larr; Back</a>
                     </div>
                   </div>
                   <form method="POST" action="/admin/panels/{pid}">
                     <input type="hidden" name="action" value="save_panel"/>
-                    <div class="form-grid">
-                      <div class="form-group"><label class="form-label">Name</label><input class="form-input" name="name" value="{esc(p['name'])}"/></div>
-                      <div class="form-group"><label class="form-label">Type</label><input class="form-input" name="type" value="{esc(p['type'])}"/></div>
-                      <div class="form-group"><label class="form-label">Status</label><select class="form-select" name="status"><option value="on" {'selected' if p['status']=='on' else ''}>ON</option><option value="paused" {'selected' if p['status']!='on' else ''}>PAUSED</option></select></div>
-                      <div class="form-group"><label class="form-label">Poll Interval (s)</label><input class="form-input mono" type="number" name="poll_interval" value="{p['poll_interval']}"/></div>
-                      <div class="form-group"><label class="form-label">Records Limit</label><input class="form-input mono" type="number" name="records" value="{p['records']}"/></div>
-                      <div class="form-group"><label class="form-label">Base URL</label><input class="form-input" name="base_url" value="{esc(p['base_url'])}"/></div>
-                      <div class="form-group"><label class="form-label">Full API URL</label><input class="form-input" name="full_api_url" value="{esc(p['full_api_url'])}"/></div>
-                      <div class="form-group"><label class="form-label">API Key</label><input class="form-input" name="api_key" value="{esc(p['api_key'])}"/></div>
-                      <div class="form-group"><label class="form-label">Bearer Token</label><input class="form-input" name="token" value="{esc(p['token'])}"/></div>
-                      <div class="form-group"><label class="form-label">Login URL</label><input class="form-input" name="login_url" value="{esc(p['login_url'])}"/></div>
-                      <div class="form-group"><label class="form-label">Username</label><input class="form-input" name="username" value="{esc(p['username'])}"/></div>
-                      <div class="form-group"><label class="form-label">Password</label><input class="form-input" type="password" name="password" value="{esc(p['password'])}"/></div>
-                      <div class="form-group"><label class="form-label">LiveAccess URL</label><input class="form-input" name="liveaccess_url" value="{esc(p['liveaccess_url'])}"/></div>
-                      <div class="form-group"><label class="form-label">Get-Msg URL</label><input class="form-input" name="getmsg_url" value="{esc(p['getmsg_url'])}"/></div>
-                      <div class="form-group"><label class="form-label">Get-Num URL</label><input class="form-input" name="getnum_url" value="{esc(p['getnum_url'])}"/></div>
-                      <div class="form-group"><label class="form-label">Traffic URL</label><input class="form-input" name="traffic_url" value="{esc(p['traffic_url'])}"/></div>
-                      <div class="form-group"><label class="form-label">SLVN Tag</label><input class="form-input" name="slvn_tag" value="{esc(p['slvn_tag'])}"/></div>
-                      <div class="form-group"><label class="form-label">SLVN Service</label><input class="form-input" name="slvn_service" value="{esc(p['slvn_service'])}"/></div>
-                      <div class="form-group"><label class="form-label">SLVN Country</label><input class="form-input" name="slvn_country" value="{esc(p['slvn_country'])}"/></div>
-                      <div class="form-group"><label class="form-label">Number Column</label><input class="form-input" name="num_col_name" value="{esc(p['num_col_name'])}"/></div>
-                      <div class="form-group"><label class="form-label">Number Index</label><input class="form-input mono" type="number" name="num_col_idx" value="{p['num_col_idx']}"/></div>
-                      <div class="form-group"><label class="form-label">SMS Column</label><input class="form-input" name="msg_col_name" value="{esc(p['msg_col_name'])}"/></div>
-                      <div class="form-group"><label class="form-label">SMS Index</label><input class="form-input mono" type="number" name="msg_col_idx" value="{p['msg_col_idx']}"/></div>
+                    <div class="grid-2">
+                      <div>
+                        <div class="form-group"><label class="form-label">Panel name</label><input class="form-input" name="name" value="{esc(p['name'])}" required maxlength="60"/></div>
+                        <div class="form-group"><label class="form-label">Type</label><select class="form-select" name="type" id="cfgPanelType">{type_opts_cfg}</select></div>
+                        <div class="form-group"><label class="form-label">Status</label><select class="form-select" name="status"><option value="on" {'selected' if p['status']=='on' else ''}>ON</option><option value="paused" {'selected' if p['status']!='on' else ''}>OFF</option></select></div>
+                        <div class="form-group"><label class="form-label">Poll interval (sec, 0 = global default)</label><input class="form-input mono" type="number" min="0" max="300" name="poll_interval" value="{int(p['poll_interval'] or 0)}"/></div>
+                        <div class="form-group"><label class="form-label">Panel console feed</label>
+                          <select class="form-select" name="console_feed">
+                            <option value="1" {'selected' if cur_con==1 else ''}>ON &mdash; OTP + panel console both (auto OTP dedupe)</option>
+                            <option value="2" {'selected' if cur_con==2 else ''}>Console Only &mdash; stream panel console SMS to website /console</option>
+                            <option value="0" {'selected' if cur_con==0 else ''}>OFF &mdash; do not mirror panel console SMS</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div>
+                        <div data-cfg="api">
+                          <div class="form-group"><label class="form-label">Base URL</label><input class="form-input mono" name="base_url" value="{esc(p['base_url'])}"/></div>
+                          <div class="form-group"><label class="form-label">API key / token</label><input class="form-input mono" type="password" autocomplete="new-password" name="api_key" value="" placeholder="{'Saved key is hidden; leave blank to retain' if p['api_key'] else 'Enter API key'}"/></div>
+                          <div class="form-group"><label class="form-label">Live Access URL <span class="card-sub">(auto range sync)</span></label><input class="form-input mono" name="liveaccess_url" value="{esc(p['liveaccess_url'])}" placeholder="blank = {{base_url}}/liveaccess"/></div>
+                        </div>
+                        <div data-cfg="captcha" style="display:none;">
+                          <div class="form-group"><label class="form-label">Login URL</label><input class="form-input mono" name="login_url" value="{esc(p['login_url'])}"/></div>
+                          <div class="form-group"><label class="form-label">CDR / message page URL</label><input class="form-input mono" name="msg_link" value="{esc(p['msg_link'])}"/></div>
+                          <div class="grid-2">
+                            <div class="form-group"><label class="form-label">Username</label><input class="form-input" name="username" value="{esc(p['username'])}"/></div>
+                            <div class="form-group"><label class="form-label">Password</label><input class="form-input" type="password" name="password" value="" placeholder="{'Saved password hidden; leave blank to retain' if p['password'] else 'password'}"/></div>
+                          </div>
+                        </div>
+                        <div data-cfg="nexa" style="display:none;">
+                          <div class="form-group"><label class="form-label">Nexa API key</label><input class="form-input mono" type="password" name="nexa_key" value="" placeholder="{'Saved key hidden; leave blank to retain' if p['nexa_key'] else 'X-API-Key'}"/></div>
+                        </div>
+                        <div data-cfg="slvn" style="display:none;">
+                          <div class="form-group"><label class="form-label">Default batch tag <span class="card-sub">(optional)</span></label><input class="form-input mono" name="slvn_tag" value="{esc(p['slvn_tag'])}" placeholder="SLVN-ETH-3"/></div>
+                          <div class="form-group"><label class="form-label">Default service <span class="card-sub">(optional)</span></label><input class="form-input" name="slvn_service" value="{esc(p['slvn_service'])}" placeholder="Facebook"/></div>
+                          <div class="form-group"><label class="form-label">Default country <span class="card-sub">(optional)</span></label><input class="form-input" name="slvn_country" value="{esc(p['slvn_country'])}" placeholder="Ethiopia or ET"/></div>
+                        </div>
+                        <div data-cfg="apipanel" style="display:none;">
+                          <div class="form-group"><label class="form-label">API URL</label><input class="form-input mono" name="api_url" value="{esc(p['api_url'])}" placeholder="https://site.com/api/getSms?token={{token}}"/></div>
+                          <div class="form-group"><label class="form-label">API Token / Key</label><input class="form-input mono" type="password" name="token" value="" placeholder="{'Saved token hidden; leave blank to retain' if p['token'] else 'optional'}"/></div>
+                          <div class="form-group"><label class="form-label">Full API URL</label><input class="form-input mono" name="full_api_url" value="{esc(p['full_api_url'])}"/></div>
+                        </div>
+                      </div>
                     </div>
-                    <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:12px;"><input type="checkbox" name="console_feed" value="1" {'checked' if p['console_feed']==1 else ''}/> Console Feed ON</label>
-                    <button type="submit" class="btn btn-primary">Save changes</button>
+                    <details style="margin-top:6px;border:1px solid var(--border);border-radius:11px;padding:10px 14px;background:rgba(255,255,255,.02);">
+                      <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--text2);">Advanced &mdash; endpoints, table columns, per-panel overrides</summary>
+                      <div class="grid-2" style="margin-top:12px;">
+                        <div>
+                          <div class="form-group"><label class="form-label">getnum URL</label><input class="form-input mono" name="getnum_url" value="{esc(p['getnum_url'])}" placeholder="auto from type"/></div>
+                          <div class="form-group"><label class="form-label">getmsg URL</label><input class="form-input mono" name="getmsg_url" value="{esc(p['getmsg_url'])}" placeholder="auto from type"/></div>
+                          <div class="form-group"><label class="form-label">traffic URL</label><input class="form-input mono" name="traffic_url" value="{esc(p['traffic_url'])}" placeholder="auto from type"/></div>
+                          <div class="form-group"><label class="form-label">Records Limit</label><input class="form-input mono" type="number" name="records" value="{int(p['records'] or 50)}"/></div>
+                        </div>
+                        <div>
+                          <div class="form-group"><label class="form-label">Number column name</label><input class="form-input" name="num_col_name" value="{esc(p['num_col_name'])}"/></div>
+                          <div class="form-group"><label class="form-label">Number column index</label><input class="form-input mono" type="number" name="num_col_idx" value="{int(p['num_col_idx'] or 0)}"/></div>
+                          <div class="form-group"><label class="form-label">Message column name</label><input class="form-input" name="msg_col_name" value="{esc(p['msg_col_name'])}"/></div>
+                          <div class="form-group"><label class="form-label">Message column index</label><input class="form-input mono" type="number" name="msg_col_idx" value="{int(p['msg_col_idx'] or 1)}"/></div>
+                        </div>
+                      </div>
+                    </details>
+                    <div style="margin-top:14px;display:flex;gap:8px;">
+                      <button type="submit" class="btn btn-primary">Save changes</button>
+                      <a href="/admin/panels" class="btn">Cancel</a>
+                    </div>
                   </form>
                 </div>
+
                 <div class="card">
-                  <div class="card-title" style="margin-bottom:10px;">Service &rarr; Country &rarr; Range Tree</div>
+                  <div class="card-header">
+                    <div><div class="card-title">Setup checklist</div><div class="card-sub">{steps_done}/6 steps done &middot; {pct_done}%</div></div>
+                    <div style="min-width:160px;height:8px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden;">
+                      <div style="height:100%;width:{pct_done}%;background:linear-gradient(90deg,var(--accent),#22c55e);"></div>
+                    </div>
+                  </div>
+                  <div style="border:1px solid var(--border);border-radius:12px;overflow:hidden;">
+                    {_chk("1. Credential / Base URL set", has_cred)}
+                    {_chk("2. Services configured", has_svc)}
+                    {_chk("3. Countries configured", has_svc)}
+                    {_chk("4. Ranges configured", has_svc)}
+                    {_chk("5. Poll / Test passing", has_test_pass)}
+                    {_chk("6. Panel ON + pull worker", is_on)}
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-title" style="margin-bottom:10px;">Service &rarr; Country &rarr; Range Tree ({len(svcs)})</div>
                   <form method="POST" action="/admin/panels/{pid}" style="margin-bottom:14px;">
                     <input type="hidden" name="action" value="add_service"/>
                     <div class="form-grid">
                       <div class="form-group"><label class="form-label">Service</label><input class="form-input" name="service" placeholder="WhatsApp" required/></div>
                       <div class="form-group"><label class="form-label">Country</label><input class="form-input" name="country" placeholder="Bangladesh" required/></div>
-                      <div class="form-group"><label class="form-label">Range Prefix</label><input class="form-input mono" name="range" placeholder="+88017" required/></div>
+                      <div class="form-group"><label class="form-label">Range Prefix / Tag</label><input class="form-input mono" name="range" placeholder="+88017 or SLVN-ETH-3" required/></div>
                     </div>
                     <button type="submit" class="btn btn-primary">+ Add service / range</button>
                   </form>
                   <div class="table-wrap"><table><thead><tr><th>Service</th><th>Country</th><th>Range</th><th>Action</th></tr></thead><tbody>{svc_rows}</tbody></table></div>
-                </div>"""
+                </div>""" + r"""
+                <script>
+                (function(){
+                  var sel = document.getElementById('cfgPanelType');
+                  function syncCfg(){
+                    var t = sel.value;
+                    var cap = (t==='Auto Captcha Panel'), nex = (t==='Nexa Panel'), api = (t==='API Panel'), slvn = (t==='SL Virtual Number'), man = (t==='Manual Panel');
+                    document.querySelectorAll('[data-cfg="api"]').forEach(function(e){ e.style.display = (cap||nex||api||man) ? 'none' : 'block'; });
+                    document.querySelectorAll('[data-cfg="captcha"]').forEach(function(e){ e.style.display = cap ? 'block' : 'none'; });
+                    document.querySelectorAll('[data-cfg="nexa"]').forEach(function(e){ e.style.display = nex ? 'block' : 'none'; });
+                    document.querySelectorAll('[data-cfg="slvn"]').forEach(function(e){ e.style.display = slvn ? 'block' : 'none'; });
+                    document.querySelectorAll('[data-cfg="apipanel"]').forEach(function(e){ e.style.display = api ? 'block' : 'none'; });
+                  }
+                  sel.addEventListener('change', syncCfg);
+                  syncCfg();
+                })();
+                </script>"""
                 return 200, {"Content-Type": "text/html; charset=utf-8"}, _admin_shell(user, s, f"Configure {p['name']}", "Panel settings & service tree", "/admin/panels", content)
 
             if path == "/admin/api":
