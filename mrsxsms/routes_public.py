@@ -24,7 +24,7 @@ from .db import (
     verify_password,
 )
 from .ui import esc, money, render_auth_page
-from .worker import _panel_getnum_endpoint, fetch_number_from_panel
+from .worker import _panel_getnum_endpoint, _panel_liveaccess_endpoint, fetch_number_from_panel, sync_panel_ranges
 
 
 def handle_login_get(msg: str = "", err: str = "") -> Tuple[int, Dict[str, str], str]:
@@ -587,7 +587,37 @@ def allocate_number_for_user(
     needed = max(0, num_req - len(rows))
     if needed > 0 and candidate_panels:
         for panel in candidate_panels:
-            eff_rng = rng or matched_rng_by_panel.get(int(panel["id"]), "")
+            pid = int(panel["id"])
+            eff_rng = rng or matched_rng_by_panel.get(pid, "")
+            if not eff_rng and _panel_liveaccess_endpoint(panel):
+                conn_chk = get_conn()
+                try:
+                    has_svcs = conn_chk.execute("SELECT 1 FROM panel_services WHERE panel_id = ? LIMIT 1", (pid,)).fetchone()
+                finally:
+                    conn_chk.close()
+                if not has_svcs:
+                    try:
+                        sync_panel_ranges(panel)
+                        conn_chk2 = get_conn()
+                        try:
+                            q_parts = ["panel_id = ?"]
+                            q_args: List[Any] = [pid]
+                            if service:
+                                q_parts.append("LOWER(service_name) = LOWER(?)")
+                                q_args.append(service)
+                            if country:
+                                q_parts.append("LOWER(country_name) = LOWER(?)")
+                                q_args.append(country)
+                            sr2 = conn_chk2.execute(
+                                f"SELECT range_prefix FROM panel_services WHERE {' AND '.join(q_parts)} ORDER BY id ASC LIMIT 1",
+                                q_args,
+                            ).fetchone()
+                            if sr2 and sr2["range_prefix"]:
+                                eff_rng = str(sr2["range_prefix"])
+                        finally:
+                            conn_chk2.close()
+                    except Exception:
+                        pass
             res = fetch_number_from_panel(panel, service=service, country=country, rng=eff_rng, count=needed)
             if res.get("ok"):
                 for item in res.get("numbers") or []:

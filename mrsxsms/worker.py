@@ -136,15 +136,105 @@ def _country_to_iso2(country: str) -> str:
     return _COUNTRY_TO_ISO2.get(c.lower(), "")
 
 
+_PREFIX_TO_COUNTRY: List[Tuple[str, str]] = sorted([
+    ("1", "USA / Canada"), ("7", "Russia / Kazakhstan"), ("20", "Egypt"), ("27", "South Africa"),
+    ("30", "Greece"), ("31", "Netherlands"), ("32", "Belgium"), ("33", "France"), ("34", "Spain"),
+    ("36", "Hungary"), ("39", "Italy"), ("40", "Romania"), ("41", "Switzerland"), ("43", "Austria"),
+    ("44", "United Kingdom"), ("45", "Denmark"), ("46", "Sweden"), ("47", "Norway"), ("48", "Poland"),
+    ("49", "Germany"), ("51", "Peru"), ("52", "Mexico"), ("53", "Cuba"), ("54", "Argentina"),
+    ("55", "Brazil"), ("56", "Chile"), ("57", "Colombia"), ("58", "Venezuela"), ("60", "Malaysia"),
+    ("61", "Australia"), ("62", "Indonesia"), ("63", "Philippines"), ("64", "New Zealand"),
+    ("65", "Singapore"), ("66", "Thailand"), ("81", "Japan"), ("82", "South Korea"),
+    ("84", "Vietnam"), ("86", "China"), ("90", "Turkey"), ("91", "India"), ("92", "Pakistan"),
+    ("93", "Afghanistan"), ("94", "Sri Lanka"), ("95", "Myanmar"), ("98", "Iran"),
+    ("211", "South Sudan"), ("212", "Morocco"), ("213", "Algeria"), ("216", "Tunisia"),
+    ("218", "Libya"), ("220", "Gambia"), ("221", "Senegal"), ("222", "Mauritania"),
+    ("223", "Mali"), ("224", "Guinea"), ("225", "Ivory Coast"), ("226", "Burkina Faso"),
+    ("227", "Niger"), ("228", "Togo"), ("229", "Benin"), ("231", "Liberia"),
+    ("232", "Sierra Leone"), ("233", "Ghana"), ("234", "Nigeria"), ("235", "Chad"),
+    ("236", "Central African Republic"), ("237", "Cameroon"), ("240", "Equatorial Guinea"),
+    ("241", "Gabon"), ("242", "Congo"), ("243", "DR Congo"), ("244", "Angola"),
+    ("249", "Sudan"), ("250", "Rwanda"), ("251", "Ethiopia"), ("252", "Somalia"),
+    ("254", "Kenya"), ("255", "Tanzania"), ("256", "Uganda"), ("257", "Burundi"),
+    ("258", "Mozambique"), ("260", "Zambia"), ("261", "Madagascar"), ("263", "Zimbabwe"),
+    ("264", "Namibia"), ("265", "Malawi"), ("266", "Lesotho"), ("267", "Botswana"),
+    ("291", "Eritrea"), ("351", "Portugal"), ("353", "Ireland"), ("358", "Finland"),
+    ("359", "Bulgaria"), ("370", "Lithuania"), ("371", "Latvia"), ("372", "Estonia"),
+    ("373", "Moldova"), ("374", "Armenia"), ("375", "Belarus"), ("380", "Ukraine"),
+    ("381", "Serbia"), ("382", "Montenegro"), ("387", "Bosnia"), ("420", "Czech Republic"),
+    ("421", "Slovakia"), ("502", "Guatemala"), ("503", "El Salvador"), ("504", "Honduras"),
+    ("505", "Nicaragua"), ("506", "Costa Rica"), ("507", "Panama"), ("508", "Saint Pierre"),
+    ("591", "Bolivia"), ("593", "Ecuador"), ("595", "Paraguay"), ("598", "Uruguay"),
+    ("679", "Fiji"), ("855", "Cambodia"), ("856", "Laos"), ("880", "Bangladesh"),
+    ("886", "Taiwan"), ("960", "Maldives"), ("961", "Lebanon"), ("962", "Jordan"),
+    ("963", "Syria"), ("964", "Iraq"), ("965", "Kuwait"), ("966", "Saudi Arabia"),
+    ("967", "Yemen"), ("968", "Oman"), ("970", "Palestine"), ("971", "UAE"),
+    ("972", "Israel"), ("973", "Bahrain"), ("974", "Qatar"), ("977", "Nepal"),
+    ("992", "Tajikistan"), ("993", "Turkmenistan"), ("994", "Azerbaijan"),
+    ("995", "Georgia"), ("996", "Kyrgyzstan"), ("998", "Uzbekistan"),
+], key=lambda kv: -len(kv[0]))
+
+_COUNTRY_TO_PREFIX: Dict[str, str] = {v.lower(): k for k, v in _PREFIX_TO_COUNTRY}
+_COUNTRY_TO_PREFIX.update({"usa": "1", "united states": "1", "canada": "1", "russia": "7", "kazakhstan": "7", "uk": "44"})
+
+
+def _prefix_to_country(raw_range: str) -> str:
+    digits = re.sub(r"[^\d]", "", str(raw_range or ""))
+    if not digits:
+        return ""
+    for pref, cname in _PREFIX_TO_COUNTRY:
+        if digits.startswith(pref):
+            return cname
+    return ""
+
+
+def _country_to_prefix(country: str) -> str:
+    c = (country or "").strip().lower()
+    if not c:
+        return ""
+    return _COUNTRY_TO_PREFIX.get(c, "")
+
+
 def _clean_base_url(raw_url: str) -> str:
     u = str(raw_url or "").strip().rstrip("/")
     if not u:
         return ""
-    for suffix in ("/getnum", "/success-otp", "/console", "/liveaccess", "/otp-monitor", "/available-services"):
-        if u.lower().endswith(suffix):
-            u = u[: -len(suffix)].rstrip("/")
+    # Strip query fragment if full URL was pasted into base_url
+    parsed = urllib.parse.urlsplit(u)
+    path = parsed.path.rstrip("/")
+    for suffix in (
+        "/getnum", "/getnumber", "/success-otp-info", "/success-otp", "/live-console",
+        "/console", "/liveaccess", "/otp-monitor", "/live-console", "/available-services",
+    ):
+        if path.lower().endswith(suffix):
+            path = path[: -len(suffix)].rstrip("/")
             break
-    return u
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+def _extract_embedded_auth(panel: Dict[str, Any]) -> Tuple[str, str]:
+    api_k = str(panel.get("api_key") or "").strip()
+    tok = str(panel.get("token") or "").strip()
+    if api_k or tok:
+        return api_k, tok
+    for field in ("full_api_url", "api_url", "base_url", "liveaccess_url"):
+        raw = str(panel.get(field) or "").strip()
+        if "?" in raw:
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(raw).query)
+            for k in ("api_key", "key", "token"):
+                if qs.get(k) and qs[k][0].strip():
+                    return qs[k][0].strip(), qs[k][0].strip()
+    return "", ""
+
+
+def _api_panel_root(panel: Dict[str, Any]) -> str:
+    for field in ("base_url", "api_url", "full_api_url", "liveaccess_url"):
+        raw = str(panel.get(field) or "").strip()
+        if raw:
+            cleaned = _clean_base_url(raw)
+            if cleaned:
+                return cleaned
+    return ""
 
 
 def _voltx_api_root(base_url: str, ptype: str) -> str:
@@ -225,11 +315,33 @@ def _panel_poll_candidates(panel: Dict[str, Any]) -> List[str]:
         return [msg_link] if msg_link else []
 
     if ptype == "API Panel":
-        for field in ("full_api_url", "api_url", "traffic_url", "base_url"):
-            val = str(panel.get(field) or "").strip()
-            if val:
-                return [val]
-        return []
+        cands: List[str] = []
+        root = _api_panel_root(panel)
+        raw_full = str(panel.get("full_api_url") or "").strip()
+        raw_api = str(panel.get("api_url") or "").strip()
+        raw_traffic = str(panel.get("traffic_url") or "").strip()
+        raw_base = str(panel.get("base_url") or "").strip()
+        # If explicit traffic/sms/console URL is provided, prefer it; avoid polling /liveaccess as SMS feed
+        for val in (raw_traffic, raw_full, raw_api, raw_base):
+            if not val:
+                continue
+            low = urllib.parse.urlsplit(val).path.lower().rstrip("/")
+            if low.endswith("/liveaccess") or low.endswith("/getnum") or low.endswith("/getnumber"):
+                continue
+            if root and low == urllib.parse.urlsplit(root).path.lower().rstrip("/"):
+                # Plain root URL -> derive /console & /success-otp before raw root
+                for suffix in ("/console", "/success-otp", "/sms"):
+                    ep = f"{root}{suffix}"
+                    if ep not in cands:
+                        cands.append(ep)
+            if val not in cands:
+                cands.append(val)
+        if root:
+            for suffix in ("/console", "/success-otp", "/sms"):
+                ep = f"{root}{suffix}"
+                if ep not in cands:
+                    cands.append(ep)
+        return cands
 
     traffic_url = str(panel.get("traffic_url") or "").strip()
     base = _clean_base_url(str(panel.get("base_url") or ""))
@@ -237,7 +349,7 @@ def _panel_poll_candidates(panel: Dict[str, Any]) -> List[str]:
 
     if ptype == "Nexa Panel":
         b = base or "https://api.nexa-otp.com"
-        return [traffic_url] if traffic_url else [f"{b}/sms/latest", f"{b}/console/logs"]
+        return [traffic_url] if traffic_url else [f"{b}/api/v1/sms/latest", f"{b}/api/v1/console/logs?limit=20", f"{b}/sms/latest"]
 
     if not base:
         return [traffic_url] if traffic_url else []
@@ -251,10 +363,10 @@ def _panel_poll_candidates(panel: Dict[str, Any]) -> List[str]:
         return [otp_ep, console_ep]
 
     if ptype == "FastX Panel":
-        return [f"{base}/api/sms", f"{base}/api/otp", traffic_url or f"{base}/api/console", f"{base}/console"]
+        return [f"{base}/api/success-otp-info", traffic_url or f"{base}/api/live-console", f"{base}/api/sms", f"{base}/api/console"]
 
     if ptype == "SL Virtual Number":
-        return [f"{base}/api/v1/developer/otp-monitor", f"{base}/otp-monitor"]
+        return [f"{base}/api/v1/developer/otp-monitor?limit=100", traffic_url or f"{base}/api/v1/developer/live-console?limit=50", f"{base}/api/v1/developer/otp-monitor"]
 
     return [base]
 
@@ -272,6 +384,12 @@ def _panel_getnum_endpoint(panel: Dict[str, Any]) -> str:
     if explicit:
         return explicit
 
+    if ptype == "API Panel":
+        root = _api_panel_root(panel)
+        if root:
+            return f"{root}/getnumber"
+        return ""
+
     base = _clean_base_url(str(panel.get("base_url") or ""))
     if base:
         if ptype in ("VoltX Panel", "Stex Panel"):
@@ -280,9 +398,14 @@ def _panel_getnum_endpoint(panel: Dict[str, Any]) -> str:
             return f"{_voltx_api_root(base, ptype)}/getnum"
         if ptype == "FastX Panel":
             return f"{base}/api/getnum"
+        if ptype == "Nexa Panel":
+            return f"{base}/api/v1/numbers/get"
         if ptype == "SL Virtual Number":
             return f"{base}/api/v1/developer/rent"
         return base
+
+    if ptype == "Nexa Panel":
+        return "https://api.nexa-otp.com/api/v1/numbers/get"
 
     for field in ("liveaccess_url", "full_api_url", "api_url"):
         val = str(panel.get(field) or "").strip()
@@ -298,6 +421,12 @@ def _panel_liveaccess_endpoint(panel: Dict[str, Any]) -> str:
     explicit = str(panel.get("liveaccess_url") or "").strip()
     if explicit:
         return explicit
+    if ptype == "API Panel":
+        full_u = str(panel.get("full_api_url") or "").strip()
+        if full_u and "/liveaccess" in full_u.lower():
+            return full_u
+        root = _api_panel_root(panel)
+        return f"{root}/liveaccess" if root else ""
     base = _clean_base_url(str(panel.get("base_url") or ""))
     if not base:
         return ""
@@ -305,8 +434,12 @@ def _panel_liveaccess_endpoint(panel: Dict[str, Any]) -> str:
         return f"{base}/api/v1/developer/available-services"
     if ptype == "VoltX SMS API":
         return f"{_voltx_api_root(base, ptype)}/liveaccess"
-    if ptype in ("VoltX Panel", "Stex Panel", "FastX Panel"):
+    if ptype in ("VoltX Panel", "Stex Panel"):
         return f"{base}/liveaccess"
+    if ptype == "FastX Panel":
+        return f"{base}/api/liveaccess"
+    if ptype == "Nexa Panel":
+        return f"{base}/api/v1/liveaccess"
     return f"{base}/liveaccess"
 
 
@@ -446,18 +579,22 @@ def _build_panel_headers(
 
 
 def _resolve_api_panel_url(url: str, panel: Dict[str, Any]) -> str:
-    tok = str(panel.get("token") or panel.get("api_key") or "").strip()
+    api_k, tok = _extract_embedded_auth(panel)
+    key_val = api_k or tok
     if "{token}" in url:
-        return url.replace("{token}", urllib.parse.quote(tok))
+        return url.replace("{token}", urllib.parse.quote(tok or api_k))
     if "{api_key}" in url:
-        return url.replace("{api_key}", urllib.parse.quote(str(panel.get("api_key") or tok)))
+        return url.replace("{api_key}", urllib.parse.quote(key_val))
     if "{key}" in url:
-        return url.replace("{key}", urllib.parse.quote(str(panel.get("api_key") or tok)))
-    if tok and not panel.get("full_api_url"):
+        return url.replace("{key}", urllib.parse.quote(key_val))
+    if key_val:
         parsed = urllib.parse.urlsplit(url)
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         if "token" not in qs and "key" not in qs and "api_key" not in qs:
-            qs["token"] = [tok]
+            if api_k:
+                qs["api_key"] = [api_k]
+            else:
+                qs["token"] = [tok]
             return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(qs, doseq=True), parsed.fragment))
     return url
 
@@ -465,8 +602,7 @@ def _resolve_api_panel_url(url: str, panel: Dict[str, Any]) -> str:
 def _append_auth_query(url: str, panel: Dict[str, Any]) -> str:
     parsed = urllib.parse.urlsplit(url)
     qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-    api_key = str(panel.get("api_key") or "").strip()
-    token = str(panel.get("token") or "").strip()
+    api_key, token = _extract_embedded_auth(panel)
     if api_key:
         if "api_key" not in qs:
             qs["api_key"] = [api_key]
@@ -563,7 +699,7 @@ def _http_get_json(
         if panel.get("login_url"):
             _ensure_panel_login(panel, force=True)
             res = _do_req(url, base_headers)
-        if not res.get("ok") and res.get("status") in (401, 403) and ptype not in ("VoltX SMS API",):
+        if not res.get("ok") and res.get("status") in (401, 403) and ptype not in ("VoltX Panel", "VoltX SMS API", "Stex Panel"):
             if panel.get("api_key") or panel.get("token"):
                 auth_url = _append_auth_query(url, panel)
                 retry_headers = _build_panel_headers(panel, extra=base_headers, include_bearer_key=True)
@@ -581,13 +717,13 @@ def _extract_console_records(res: Dict[str, Any]) -> List[Any]:
     if isinstance(data, list):
         records = data
     elif isinstance(data, dict):
-        for key in ("records", "data", "messages", "sms", "otps", "rows", "aaData", "console", "feed", "items", "list", "logs"):
+        for key in ("hits", "records", "data", "messages", "sms", "otps", "rows", "aaData", "console", "feed", "items", "list", "logs"):
             val = data.get(key)
             if isinstance(val, list):
                 records = val
                 break
             if isinstance(val, dict):
-                for subk in ("records", "rows", "items", "messages", "sms", "data", "otps"):
+                for subk in ("hits", "records", "rows", "items", "messages", "sms", "data", "otps"):
                     if isinstance(val.get(subk), list):
                         records = val[subk]
                         break
@@ -655,7 +791,7 @@ def _ingest_records(conn, pid: int, panel_row: Dict[str, Any], records: List[Any
                 or item.get("body")
                 or ""
             ).strip()
-            plat = str(item.get("platform") or item.get("service") or item.get("serviceName") or item.get("sender") or item.get("cli") or "").strip()
+            plat = str(item.get("platform") or item.get("service") or item.get("sid") or item.get("serviceName") or item.get("sender") or item.get("cli") or "").strip()
             country = str(item.get("country") or item.get("country_name") or item.get("countryName") or "").strip()
             range_pref = str(item.get("range") or item.get("range_prefix") or item.get("rangePrefix") or "").strip()
             otp = str(item.get("otp") or item.get("otp_code") or item.get("code") or "").strip()
@@ -725,7 +861,7 @@ def poll_single_panel(panel_row: Dict[str, Any]) -> Dict[str, Any]:
     # For VoltX / Stex when Console+OTP (1), poll /success-otp and /console if needed so both OTPs & console stream
     for idx, ep in enumerate(candidates):
         target_url = _resolve_api_panel_url(ep, panel_row) if ptype == "API Panel" else ep
-        r = _http_get_json(target_url, headers=headers, timeout=8, panel=panel_row)
+        r = _http_get_json(target_url, headers=headers, timeout=12, panel=panel_row)
         total_dur += float(r.get("duration") or 0.0)
         if r.get("ok"):
             any_success = True
@@ -924,6 +1060,8 @@ def fetch_number_from_panel(
     eff_range = (rng or "").strip()
     if ptype == "FastX Panel" and eff_range.upper().startswith("X/"):
         eff_range = eff_range[2:].strip()
+    if not eff_range and eff_country:
+        eff_range = _country_to_prefix(eff_country)
 
     num_col = str(panel_row.get("num_col_name") or "number")
     num_idx = max(0, int(panel_row.get("num_col_idx") or 0))
@@ -952,7 +1090,42 @@ def fetch_number_from_panel(
         if res.get("ok"):
             extracted = _extract_numbers_from_response(res, num_col=num_col, num_idx=num_idx)
 
-    elif ptype in ("VoltX SMS API", "FastX Panel"):
+    elif ptype in ("VoltX Panel", "VoltX SMS API", "Stex Panel"):
+        rid_val = eff_range or str(panel_row.get("slvn_tag") or "").strip() or eff_country
+        rid_clean = rid_val.rstrip("Xx*") if rid_val else ""
+        rid_candidates = [rid_val] + ([rid_clean] if rid_clean and rid_clean != rid_val else [])
+        json_hdrs = _build_panel_headers(panel_row, {"Content-Type": "application/json"})
+        form_hdrs = _build_panel_headers(panel_row, {"Content-Type": "application/x-www-form-urlencoded"})
+
+        def _voltx_attempts() -> List[Tuple[str, str, Dict[str, str], Optional[bytes]]]:
+            tries: List[Tuple[str, str, Dict[str, str], Optional[bytes]]] = []
+            for rv in rid_candidates or [""]:
+                body_j = json.dumps({"rid": rv} if rv else {"service": eff_service, "country": eff_country}).encode("utf-8")
+                body_f = urllib.parse.urlencode({"rid": rv} if rv else {"service": eff_service, "country": eff_country}).encode("utf-8")
+                get_u = _format_panel_url(raw_url, panel_row, {"rid": rv, "service": eff_service, "country": eff_country, "range": rv})
+                if ptype == "VoltX SMS API":
+                    tries.append(("POST", raw_url, form_hdrs, body_f))
+                    tries.append(("POST", raw_url, json_hdrs, body_j))
+                else:
+                    tries.append(("POST", raw_url, json_hdrs, body_j))
+                    tries.append(("POST", raw_url, form_hdrs, body_f))
+                tries.append(("GET", get_u, headers, None))
+            return tries
+
+        for mth, ep_u, hdrs, bbytes in _voltx_attempts():
+            r_try = _http_get_json(ep_u, headers=hdrs, timeout=10, method=mth, body_bytes=bbytes, panel=panel_row)
+            if not res.get("ok"):
+                res = r_try
+            if r_try.get("ok"):
+                cand_nums = _extract_numbers_from_response(r_try, num_col=num_col, num_idx=num_idx)
+                if cand_nums:
+                    res = r_try
+                    extracted = cand_nums
+                    break
+                if res.get("status") != 200 or not extracted:
+                    res = r_try
+
+    elif ptype in ("FastX Panel", "Nexa Panel"):
         post_body: Dict[str, Any] = {}
         if eff_service:
             post_body["service"] = eff_service
@@ -976,31 +1149,47 @@ def fetch_number_from_panel(
                     res = res2
 
     else:
-        # VoltX Panel, Stex Panel, API Panel -> GET first, fallback POST JSON
+        # API Panel -> supports /getnumber, /getnum, custom template, GET + POST JSON
+        root = _api_panel_root(panel_row)
+        ep_cands = [raw_url]
+        if root and not panel_row.get("getnum_url"):
+            for sfx in ("/getnumber", "/getnum"):
+                u_sfx = f"{root}{sfx}"
+                if u_sfx not in ep_cands:
+                    ep_cands.append(u_sfx)
+
         params = {
             "service": eff_service,
             "country": eff_country,
             "range": eff_range,
             "count": str(max(1, count)),
         }
-        url = _format_panel_url(raw_url, panel_row, params)
-        res = _http_get_json(url, headers=headers, timeout=10, method="GET", panel=panel_row)
-        extracted = _extract_numbers_from_response(res, num_col=num_col, num_idx=num_idx) if res.get("ok") else []
-
-        if not extracted and res.get("status") in (200, 400, 404, 405, 422):
-            post_headers = _build_panel_headers(panel_row, {"Content-Type": "application/json"})
-            payload = json.dumps({
-                "service": eff_service,
-                "country": eff_country,
-                "range": eff_range,
-                "prefix": eff_range,
-                "count": max(1, count),
-            }).encode("utf-8")
-            res2 = _http_get_json(raw_url, headers=post_headers, timeout=10, method="POST", body_bytes=payload, panel=panel_row)
-            if res2.get("ok"):
-                extracted = _extract_numbers_from_response(res2, num_col=num_col, num_idx=num_idx)
+        post_headers = _build_panel_headers(panel_row, {"Content-Type": "application/json"})
+        for ep in ep_cands:
+            base_ep = _resolve_api_panel_url(ep, panel_row)
+            get_u = _format_panel_url(base_ep, panel_row, params)
+            r_get = _http_get_json(get_u, headers=headers, timeout=10, method="GET", panel=panel_row)
+            if not res.get("ok"):
+                res = r_get
+            if r_get.get("ok"):
+                extracted = _extract_numbers_from_response(r_get, num_col=num_col, num_idx=num_idx)
                 if extracted:
-                    res = res2
+                    res = r_get
+                    break
+            if r_get.get("status") in (200, 400, 405, 422):
+                payload = json.dumps({
+                    "service": eff_service,
+                    "country": eff_country,
+                    "range": eff_range,
+                    "prefix": eff_range,
+                    "count": max(1, count),
+                }).encode("utf-8")
+                r_post = _http_get_json(base_ep, headers=post_headers, timeout=10, method="POST", body_bytes=payload, panel=panel_row)
+                if r_post.get("ok"):
+                    extracted = _extract_numbers_from_response(r_post, num_col=num_col, num_idx=num_idx)
+                    if extracted:
+                        res = r_post
+                        break
 
     if not res.get("ok"):
         err_msg = str(res.get("error") or "Panel API request failed")
@@ -1093,13 +1282,16 @@ def sync_panel_ranges(panel_row: Dict[str, Any]) -> Dict[str, Any]:
     url = _panel_liveaccess_endpoint(panel_row)
     if not url:
         return {"ok": False, "message": "Set Base URL or LiveAccess URL before syncing ranges."}
+    if ptype == "API Panel":
+        url = _resolve_api_panel_url(url, panel_row)
     headers = _build_panel_headers(panel_row)
     res = _http_get_json(url, headers=headers, timeout=10, panel=panel_row)
     if not res.get("ok") and not panel_row.get("liveaccess_url"):
-        # Try fallback /liveaccess at raw base_url
-        b = _clean_base_url(str(panel_row.get("base_url") or ""))
+        b = _api_panel_root(panel_row) if ptype == "API Panel" else _clean_base_url(str(panel_row.get("base_url") or ""))
         if b:
             alt_url = f"{b}/liveaccess"
+            if ptype == "API Panel":
+                alt_url = _resolve_api_panel_url(alt_url, panel_row)
             if alt_url != url:
                 res2 = _http_get_json(alt_url, headers=headers, timeout=10, panel=panel_row)
                 if res2.get("ok"):
@@ -1108,66 +1300,73 @@ def sync_panel_ranges(panel_row: Dict[str, Any]) -> Dict[str, Any]:
     if not res.get("ok"):
         return {"ok": False, "message": f"Range sync failed ({url}): {res.get('error')}"}
 
+    def _expand_service_entry(sname: str, raw_rname: Any) -> Dict[str, str]:
+        if isinstance(raw_rname, dict):
+            rng_v = str(raw_rname.get("range") or raw_rname.get("prefix") or raw_rname.get("rangePrefix") or raw_rname.get("tag") or raw_rname.get("name") or "").strip()
+            ctry_v = str(raw_rname.get("country") or raw_rname.get("countryName") or raw_rname.get("name") or "").strip()
+            if not ctry_v and rng_v:
+                ctry_v = _prefix_to_country(rng_v) or rng_v
+            return {
+                "service": sname,
+                "country": ctry_v or "Global",
+                "range": rng_v or sname,
+                "iso": str(raw_rname.get("iso") or raw_rname.get("countryCode") or "").strip(),
+            }
+        rtxt = str(raw_rname or "").strip()
+        if re.search(r"^\+?\d[\dXx*]{2,}$", rtxt):
+            inferred = _prefix_to_country(rtxt)
+            return {"service": sname, "country": inferred or rtxt, "range": rtxt, "iso": ""}
+        return {"service": sname, "country": rtxt or "Global", "range": _country_to_prefix(rtxt) or rtxt, "iso": ""}
+
     data = res.get("data")
     items: List[Any] = []
     if isinstance(data, list):
         items = data
     elif isinstance(data, dict):
-        if isinstance(data.get("services"), list):
-            for sitem in data["services"]:
-                if isinstance(sitem, dict) and isinstance(sitem.get("ranges"), list):
-                    sname = str(sitem.get("sid") or sitem.get("service") or sitem.get("name") or "SMS").strip()
-                    for rname in sitem["ranges"]:
-                        if isinstance(rname, dict):
-                            items.append({
-                                "service": sname,
-                                "country": rname.get("country") or rname.get("countryName") or rname.get("name") or rname.get("range") or "Global",
-                                "range": rname.get("range") or rname.get("prefix") or rname.get("rangePrefix") or rname.get("tag") or rname.get("name") or sname,
-                                "iso": rname.get("iso") or rname.get("countryCode") or "",
-                            })
-                        else:
-                            items.append({"service": sname, "country": str(rname), "range": str(rname)})
-                else:
-                    items.append(sitem)
-        elif isinstance(data.get("services"), dict):
-            for sname, svals in data["services"].items():
-                if isinstance(svals, list):
-                    for rname in svals:
-                        if isinstance(rname, dict):
-                            items.append({
-                                "service": sname,
-                                "country": rname.get("country") or rname.get("countryName") or rname.get("name") or rname.get("range") or "Global",
-                                "range": rname.get("range") or rname.get("prefix") or rname.get("rangePrefix") or rname.get("tag") or rname.get("name") or sname,
-                                "iso": rname.get("iso") or rname.get("countryCode") or "",
-                            })
-                        else:
-                            items.append({"service": sname, "country": str(rname), "range": str(rname)})
+        svc_containers = [data]
+        if isinstance(data.get("data"), dict):
+            svc_containers.insert(0, data["data"])
+
+        for cont in svc_containers:
+            if isinstance(cont.get("services"), list):
+                for sitem in cont["services"]:
+                    if isinstance(sitem, dict) and isinstance(sitem.get("ranges"), list):
+                        sname = str(sitem.get("sid") or sitem.get("service") or sitem.get("name") or "SMS").strip()
+                        for rname in sitem["ranges"]:
+                            items.append(_expand_service_entry(sname, rname))
+                    else:
+                        items.append(sitem)
+                if items:
+                    break
+            elif isinstance(cont.get("services"), dict):
+                for sname, svals in cont["services"].items():
+                    if isinstance(svals, list):
+                        for rname in svals:
+                            items.append(_expand_service_entry(sname, rname))
+                if items:
+                    break
+
         if not items:
-            for k in ("ranges", "data", "items", "aaData", "records", "availableServices"):
-                if isinstance(data.get(k), list):
-                    items = data[k]
+            for cont in svc_containers:
+                for k in ("ranges", "data", "items", "aaData", "records", "availableServices"):
+                    if isinstance(cont.get(k), list):
+                        items = cont[k]
+                        break
+                if items:
                     break
         if not items:
             for k, v in data.items():
-                if k in ("ok", "success", "status", "message", "msg", "error", "raw") or not isinstance(v, list):
+                if k in ("ok", "success", "status", "message", "msg", "error", "raw", "meta") or not isinstance(v, list):
                     continue
                 for rname in v:
-                    if isinstance(rname, dict):
-                        items.append({
-                            "service": rname.get("service") or k,
-                            "country": rname.get("country") or rname.get("countryName") or rname.get("name") or "Global",
-                            "range": rname.get("range") or rname.get("prefix") or rname.get("rangePrefix") or rname.get("tag") or str(k),
-                            "iso": rname.get("iso") or rname.get("countryCode") or "",
-                        })
-                    else:
-                        items.append({"service": k, "country": str(rname), "range": str(rname)})
+                    items.append(_expand_service_entry(k, rname))
 
     now = int(time.time())
     synced = 0
     with _DB_LOCK:
         conn = get_conn()
         try:
-            for item in items[:1000]:
+            for item in items[:2000]:
                 if isinstance(item, dict):
                     svc = str(
                         item.get("service")
@@ -1178,13 +1377,6 @@ def sync_panel_ranges(panel_row: Dict[str, Any]) -> Dict[str, Any]:
                         or panel_row.get("slvn_service")
                         or "WhatsApp"
                     ).strip()
-                    ctry = str(
-                        item.get("country")
-                        or item.get("countryName")
-                        or item.get("country_name")
-                        or panel_row.get("slvn_country")
-                        or "Global"
-                    ).strip()
                     rng = str(
                         item.get("range")
                         or item.get("range_prefix")
@@ -1193,6 +1385,16 @@ def sync_panel_ranges(panel_row: Dict[str, Any]) -> Dict[str, Any]:
                         or item.get("tag")
                         or ""
                     ).strip()
+                    ctry = str(
+                        item.get("country")
+                        or item.get("countryName")
+                        or item.get("country_name")
+                        or ""
+                    ).strip()
+                    if not ctry and rng:
+                        ctry = _prefix_to_country(rng) or rng
+                    if not ctry:
+                        ctry = str(panel_row.get("slvn_country") or "Global").strip()
                     iso = str(item.get("iso") or item.get("countryCode") or item.get("country_iso") or "").strip().upper()[:8]
                 elif isinstance(item, (list, tuple)) and len(item) >= 3:
                     svc = str(item[0]).strip() or "WhatsApp"
@@ -1246,7 +1448,7 @@ def _worker_loop() -> None:
                 futures = [pool.submit(poll_single_panel, p) for p in due]
                 for f in futures:
                     try:
-                        f.result(timeout=12)
+                        f.result(timeout=20)
                     except Exception as exc:
                         log_error("pull_worker", "Panel poll error", str(exc))
 

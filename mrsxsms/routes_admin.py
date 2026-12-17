@@ -389,23 +389,42 @@ def handle_admin(
                             con_mode = 1
                         poll_sec = max(0, _safe_int(form.get("poll_interval"), 0))
                         base_u = (form.get("base_url") or "").strip()
+                        api_u = (form.get("api_url") or "").strip()
+                        full_u = (form.get("full_api_url") or "").strip()
                         if ptype == "Nexa Panel" and not base_u:
                             base_u = (form.get("nexa_base_url") or "").strip()
+                        if ptype == "API Panel" and not api_u and base_u:
+                            api_u = base_u
+                        if ptype == "API Panel" and not base_u and api_u:
+                            base_u = api_u
                         api_k = (form.get("api_key") or "").strip()
+                        tok_v = (form.get("token") or "").strip()
                         nexa_k = (form.get("nexa_key") or "").strip()
                         if ptype == "Nexa Panel" and nexa_k and not api_k:
                             api_k = nexa_k
+                        if not api_k and tok_v:
+                            api_k = tok_v
+                        if not api_k:
+                            for raw_u in (full_u, api_u, base_u):
+                                if "?" in raw_u:
+                                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(raw_u).query)
+                                    for qk in ("api_key", "key", "token"):
+                                        if qs.get(qk) and qs[qk][0].strip():
+                                            api_k = qs[qk][0].strip()
+                                            break
+                                if api_k:
+                                    break
                         rec_lim = max(0, _safe_int(form.get("records"), 50)) or 50
 
                         cur = conn.execute(
                             """
                             INSERT INTO panels
                             (name, type, status, console_feed, poll_interval, base_url, api_key, token,
-                             liveaccess_url, login_url, username, password, nexa_key, full_api_url,
+                             api_url, liveaccess_url, login_url, username, password, nexa_key, full_api_url,
                              getnum_url, getmsg_url, msg_link, traffic_url,
                              slvn_tag, slvn_service, slvn_country,
                              num_col_name, msg_col_name, records, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 (form.get("name") or "New Panel").strip(),
@@ -415,13 +434,14 @@ def handle_admin(
                                 poll_sec,
                                 base_u,
                                 api_k,
-                                (form.get("token") or "").strip(),
+                                tok_v,
+                                api_u,
                                 (form.get("liveaccess_url") or "").strip(),
                                 (form.get("login_url") or "").strip(),
                                 (form.get("username") or "").strip(),
                                 (form.get("password") or "").strip(),
                                 nexa_k,
-                                (form.get("full_api_url") or "").strip(),
+                                full_u,
                                 (form.get("getnum_url") or "").strip(),
                                 (form.get("getmsg_url") or "").strip(),
                                 (form.get("msg_link") or "").strip(),
@@ -483,6 +503,14 @@ def handle_admin(
                         new_password = (form.get("password") or "").strip() or existing_p["password"]
                         new_nexa_key = (form.get("nexa_key") or "").strip() or existing_p["nexa_key"]
                         new_token = (form.get("token") or "").strip() or existing_p["token"]
+                        if not new_api_key and new_token:
+                            new_api_key = new_token
+                        new_base_u = (form.get("base_url") or "").strip()
+                        new_api_u = (form.get("api_url") or "").strip()
+                        if ptype == "API Panel" and not new_base_u and new_api_u:
+                            new_base_u = new_api_u
+                        if ptype == "API Panel" and not new_api_u and new_base_u:
+                            new_api_u = new_base_u
                         rec_lim = max(0, _safe_int(form.get("records"), int(existing_p["records"] or 50))) or 50
                         conn.execute(
                             """
@@ -499,7 +527,7 @@ def handle_admin(
                                 p_status,
                                 poll_sec,
                                 con_mode,
-                                (form.get("base_url") or "").strip(),
+                                new_base_u,
                                 new_api_key,
                                 (form.get("liveaccess_url") or "").strip(),
                                 (form.get("login_url") or "").strip(),
@@ -507,7 +535,7 @@ def handle_admin(
                                 (form.get("username") or "").strip(),
                                 new_password,
                                 new_nexa_key,
-                                (form.get("api_url") or "").strip(),
+                                new_api_u,
                                 new_token,
                                 (form.get("full_api_url") or "").strip(),
                                 (form.get("getnum_url") or "").strip(),
@@ -1207,28 +1235,28 @@ def handle_admin(
                     },
                     "VoltX Panel": {
                       tagline: "VoltX-style JSON API (mauthapi header)",
-                      needs: [["Base URL", "Panel root URL — e.g. https://volt-x.com/api"], ["API key", "VoltX API key (sent in mauthapi header)"]],
-                      tip: "GET /getnum, /success-otp, /console & /liveaccess are derived automatically from Base URL."
+                      needs: [["Base URL", "Panel root URL — e.g. https://api.2oo9.cloud/<id>/<name>/@public/api"], ["API key", "VoltX API key (sent as mauthapi header)"]],
+                      tip: "POST /getnum {" + '"rid"' + "} · GET /success-otp · GET /console · GET /liveaccess."
                     },
                     "VoltX SMS API": {
                       tagline: "VoltX public SMS API (@public/api routes, mauthapi header)",
-                      needs: [["Base URL", "Provider API root — e.g. https://api.2oo9.cloud/<id>/<name>/@public/api"], ["API key", "Stored server-side and sent as the mauthapi request header"]],
-                      tip: "POST /getnum, /success-otp, /console & /liveaccess are derived automatically."
+                      needs: [["Base URL", "Provider API root — e.g. https://api.2oo9.cloud/<id>/<name>"], ["API key", "Stored server-side and sent as the mauthapi request header"]],
+                      tip: "POST /@public/api/getnum (rid=...) · GET /@public/api/success-otp · /console · /liveaccess."
                     },
                     "FastX Panel": {
                       tagline: "FastX API (X-API-Key header)",
                       needs: [["Base URL", "e.g. https://api.fastx-otp.com"], ["API key", "FastX panel API key (X-API-Key header)"]],
-                      tip: "POST /api/getnum & /api/sms are derived automatically; X/ prefixes are stripped."
+                      tip: "POST /api/getnum · GET /api/success-otp-info · GET /api/live-console (X/ stripped automatically)."
                     },
                     "Stex Panel": {
                       tagline: "Stex API (VoltX-compatible, mauthapi header)",
                       needs: [["Base URL", "e.g. https://api.2oo9.cloud/<token>/@public/api"], ["API key", "Stex panel API key"]],
-                      tip: "Enter the full @public/api root in Base URL."
+                      tip: "POST /getnum {" + '"rid"' + "} · GET /success-otp · GET /console."
                     },
                     "API Panel": {
-                      tagline: "Generic JSON or HTML API (api_url + optional token)",
-                      needs: [["API URL", "SMS list endpoint — with or without {token} placeholder"]],
-                      tip: "Supports URL + token, {token} placeholder, or full pre-authenticated URL."
+                      tagline: "Generic JSON / AX / Custom API (Base/API URL + Key)",
+                      needs: [["API URL", "Base API root (e.g. https://axnumberserver.shop/number/api) or SMS endpoint"], ["API Token / Key", "Sent automatically as ?api_key= / ?token= / X-API-Key"]],
+                      tip: "Auto-discovers /console, /liveaccess, and /getnumber or uses your custom URL."
                     },
                     "Auto Captcha Panel": {
                       tagline: "Login + math captcha solver + HTML table scrape",
@@ -1236,14 +1264,14 @@ def handle_admin(
                       tip: "Adjust column names/indices in Configure -> Advanced if needed."
                     },
                     "Nexa Panel": {
-                      tagline: "Nexa global listener (sms/latest + console/logs)",
+                      tagline: "Nexa global listener (api/v1/sms/latest + console/logs)",
                       needs: [["Nexa API key", "X-API-Key from Nexa dashboard"]],
-                      tip: "Starts polling live console & OTPs immediately with your Nexa key."
+                      tip: "POST /api/v1/numbers/get · GET /api/v1/sms/latest · GET /api/v1/console/logs?limit=20."
                     },
                     "SL Virtual Number": {
                       tagline: "SL Virtual Number developer API (X-API-KEY header)",
                       needs: [["Base URL", "https://slvirtualnumber.com"], ["API key", "SLVN developer key (X-API-KEY header)"]],
-                      tip: "POST /api/v1/developer/rent, /otp-monitor & /available-services work automatically."
+                      tip: "POST /api/v1/developer/rent · /otp-monitor?limit=100 · /live-console?limit=50 · /available-services."
                     }
                   };
                   var sel = document.getElementById('panelType');
