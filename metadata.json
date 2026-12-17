@@ -1,0 +1,6 @@
+{
+  "name": "MRS X SMS",
+  "description": "Professional Number Management Platform with User, Agent, and Admin panels",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
