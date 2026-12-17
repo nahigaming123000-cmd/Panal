@@ -88,6 +88,13 @@ def _base_url(headers: Dict[str, str]) -> str:
     return f"{proto}://{host}"
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(float(str(val).strip()))
+    except Exception:
+        return default
+
+
 def handle_admin(
     user,
     path: str,
@@ -385,7 +392,7 @@ def handle_admin(
                                 (form.get("name") or "New Panel").strip(),
                                 (form.get("type") or "api").strip(),
                                 1 if form.get("console_feed") == "1" else 0,
-                                max(2, int(form.get("poll_interval") or 5)),
+                                max(2, _safe_int(form.get("poll_interval"), 5)),
                                 (form.get("base_url") or "").strip(),
                                 (form.get("api_key") or "").strip(),
                                 (form.get("token") or "").strip(),
@@ -403,7 +410,7 @@ def handle_admin(
                                 (form.get("slvn_country") or "").strip(),
                                 (form.get("num_col_name") or "number").strip(),
                                 (form.get("msg_col_name") or "sms").strip(),
-                                max(1, int(form.get("records") or 50)),
+                                max(1, _safe_int(form.get("records"), 50)),
                                 now,
                             ),
                         )
@@ -1020,7 +1027,7 @@ def handle_admin(
                       <div class="form-group"><label class="form-label">Panel Type</label><select class="form-select" name="type"><option value="slvn">SL Virtual Number</option><option value="voltx">VoltX</option><option value="fastx">FastX</option><option value="stex">Stex</option><option value="nexa">Nexa</option><option value="autocaptcha">Auto Captcha</option><option value="api">Custom API</option></select></div>
                       <div class="form-group"><label class="form-label">Poll Interval (s)</label><input class="form-input mono" type="number" name="poll_interval" value="5"/></div>
                       <div class="form-group"><label class="form-label">Live Console / Get-Msg Endpoint</label><input class="form-input" type="url" name="getmsg_url" placeholder="https://.../api/sms"/></div>
-                      <div class="form-group"><label class="form-label">Get-Num API Endpoint</label><input class="form-input" type="url" name="getnum_url" placeholder="https://.../api/getnum?range={range}&amp;service={service}"/></div>
+                      <div class="form-group"><label class="form-label">Get-Num API Endpoint</label><input class="form-input" type="url" name="getnum_url" placeholder="https://.../api/getnum?range={{range}}&amp;service={{service}}"/></div>
                       <div class="form-group"><label class="form-label">LiveAccess Services URL</label><input class="form-input" type="url" name="liveaccess_url" placeholder="https://.../api/services"/></div>
                       <div class="form-group"><label class="form-label">Base URL (Fallback)</label><input class="form-input" type="url" name="base_url" placeholder="https://..."/></div>
                       <div class="form-group"><label class="form-label">API Key</label><input class="form-input" type="text" name="api_key"/></div>

@@ -379,14 +379,25 @@ class MRSHandler(BaseHTTPRequestHandler):
 
         self._send(404, {"Content-Type": "text/plain"}, "Page not found")
 
+    def _safe_dispatch(self, method: str) -> None:
+        try:
+            self._dispatch(method)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            try:
+                self._send(500, {"Content-Type": "text/plain; charset=utf-8", "Connection": "close"}, f"Internal Server Error: {exc}")
+            except Exception:
+                pass
+
     def do_GET(self):
-        self._dispatch("GET")
+        self._safe_dispatch("GET")
 
     def do_POST(self):
-        self._dispatch("POST")
+        self._safe_dispatch("POST")
 
     def do_HEAD(self):
-        self._dispatch("HEAD")
+        self._safe_dispatch("HEAD")
 
 
 def main() -> None:
