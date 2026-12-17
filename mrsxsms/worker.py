@@ -140,7 +140,7 @@ def _ensure_panel_login(panel: Dict[str, Any], force: bool = False) -> None:
         login_url,
         data=payload,
         headers={
-            "User-Agent": "MRSXSMS/1.0",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Content-Type": "application/x-www-form-urlencoded",
         },
         method="POST",
@@ -152,16 +152,66 @@ def _ensure_panel_login(panel: Dict[str, Any], force: bool = False) -> None:
         pass
 
 
-def _build_panel_headers(panel: Optional[Dict[str, Any]], extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    headers = {"User-Agent": "MRSXSMS/1.0"}
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _build_panel_headers(panel: Optional[Dict[str, Any]], extra: Optional[Dict[str, str]] = None, include_bearer_key: bool = False) -> Dict[str, str]:
+    headers = {
+        "User-Agent": _BROWSER_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
     if panel:
         if panel.get("api_key"):
             headers["X-API-Key"] = str(panel["api_key"])
         if panel.get("token"):
             headers["Authorization"] = f"Bearer {panel['token']}"
+        elif include_bearer_key and panel.get("api_key"):
+            headers["Authorization"] = f"Bearer {panel['api_key']}"
     if extra:
         headers.update(extra)
     return headers
+
+
+def _append_auth_query(url: str, panel: Dict[str, Any]) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    api_key = str(panel.get("api_key") or "").strip()
+    token = str(panel.get("token") or "").strip()
+    if api_key:
+        if "api_key" not in qs:
+            qs["api_key"] = [api_key]
+        if "key" not in qs:
+            qs["key"] = [api_key]
+    if token and "token" not in qs:
+        qs["token"] = [token]
+    elif api_key and "token" not in qs:
+        qs["token"] = [api_key]
+    new_query = urllib.parse.urlencode(qs, doseq=True)
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
+
+
+def _format_http_error(code: int, raw_body: str) -> str:
+    txt = (raw_body or "").strip()
+    if not txt:
+        return f"HTTP {code}"
+    try:
+        j = json.loads(txt)
+        if isinstance(j, dict):
+            detail = j.get("error") or j.get("message") or j.get("msg") or j.get("detail")
+            if detail:
+                return f"HTTP {code} ({str(detail)[:180]})"
+    except Exception:
+        pass
+    low = txt.lower()
+    if "cloudflare" in low or "just a moment" in low or "attention required" in low:
+        return f"HTTP {code} (Cloudflare/WAF blocked server IP or headers)"
+    clean = re.sub(r"<[^>]+>", " ", txt)
+    clean = re.sub(r"\s+", " ", clean).strip()[:160]
+    return f"HTTP {code} ({clean})" if clean else f"HTTP {code}"
 
 
 def _http_get_json(
@@ -179,11 +229,11 @@ def _http_get_json(
     if panel:
         _ensure_panel_login(panel, force=False)
 
-    def _do_req() -> Dict[str, Any]:
+    def _do_req(target_url: str, req_headers: Dict[str, str]) -> Dict[str, Any]:
         req = urllib.request.Request(
-            url,
+            target_url,
             data=body_bytes,
-            headers=headers or {"User-Agent": "MRSXSMS/1.0"},
+            headers=req_headers,
             method=method,
         )
         t0 = time.time()
@@ -205,14 +255,36 @@ def _http_get_json(
                     data = {"raw": text[:4000]}
                 return {"ok": True, "status": resp.status, "duration": dt, "data": data, "raw_text": text}
         except urllib.error.HTTPError as e:
-            return {"ok": False, "status": e.code, "duration": round(time.time() - t0, 3), "error": f"HTTP {e.code}"}
+            err_raw = ""
+            try:
+                err_raw = e.read(4096).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "status": e.code,
+                "duration": round(time.time() - t0, 3),
+                "error": _format_http_error(e.code, err_raw),
+                "raw_text": err_raw,
+            }
         except Exception as e:
             return {"ok": False, "duration": round(time.time() - t0, 3), "error": str(e)}
 
-    res = _do_req()
-    if not res.get("ok") and res.get("status") in (401, 403) and panel and panel.get("login_url"):
-        _ensure_panel_login(panel, force=True)
-        res = _do_req()
+    base_headers = headers or _build_panel_headers(panel)
+    res = _do_req(url, base_headers)
+    if not res.get("ok") and res.get("status") in (401, 403) and panel:
+        if panel.get("login_url"):
+            _ensure_panel_login(panel, force=True)
+            res = _do_req(url, base_headers)
+        if not res.get("ok") and res.get("status") in (401, 403) and (panel.get("api_key") or panel.get("token")):
+            auth_url = _append_auth_query(url, panel)
+            retry_headers = _build_panel_headers(panel, extra=base_headers, include_bearer_key=True)
+            res2 = _do_req(auth_url, retry_headers)
+            if res2.get("ok"):
+                return res2
+            # Preserve the more descriptive error message if retry also failed
+            if len(str(res2.get("error") or "")) > len(str(res.get("error") or "")):
+                res = res2
     return res
 
 
@@ -519,8 +591,8 @@ def fetch_number_from_panel(
 
     extracted = _extract_numbers_from_response(res, num_col=num_col, num_idx=num_idx) if res.get("ok") else []
 
-    # Fallback to POST JSON if GET returned 405 or didn't yield numbers cleanly
-    if not extracted and (res.get("status") == 405 or not res.get("ok")):
+    # Fallback to POST JSON only when endpoint signals method/payload mismatch (not auth/WAF failure unless POST succeeds)
+    if not extracted and (res.get("status") in (400, 404, 405, 422)):
         post_headers = _build_panel_headers(panel_row, {"Content-Type": "application/json", "Accept": "application/json"})
         payload = json.dumps({
             "service": params["service"],
@@ -619,10 +691,26 @@ def sync_panel_ranges(panel_row: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(data, list):
         items = data
     elif isinstance(data, dict):
-        for k in ("ranges", "services", "data", "items", "aaData", "records"):
-            if isinstance(data.get(k), list):
-                items = data[k]
-                break
+        if isinstance(data.get("services"), list):
+            for sitem in data["services"]:
+                if isinstance(sitem, dict) and isinstance(sitem.get("ranges"), list):
+                    sname = str(sitem.get("sid") or sitem.get("service") or sitem.get("name") or "SMS").strip()
+                    for rname in sitem["ranges"]:
+                        if isinstance(rname, dict):
+                            items.append({
+                                "service": sname,
+                                "country": rname.get("country") or rname.get("name") or rname.get("range") or "Global",
+                                "range": rname.get("range") or rname.get("prefix") or rname.get("name") or sname,
+                            })
+                        else:
+                            items.append({"service": sname, "country": str(rname), "range": str(rname)})
+                else:
+                    items.append(sitem)
+        if not items:
+            for k in ("ranges", "data", "items", "aaData", "records"):
+                if isinstance(data.get(k), list):
+                    items = data[k]
+                    break
 
     now = int(time.time())
     synced = 0

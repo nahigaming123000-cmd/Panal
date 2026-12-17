@@ -554,14 +554,16 @@ def allocate_number_for_user(
                     svc_where.append("REPLACE(range_prefix, '+', '') LIKE ?")
                     svc_params.append(digits + "%")
                 matched_pids: List[int] = []
+                matched_rng_by_panel: Dict[int, str] = {}
                 if svc_where:
-                    matched_pids = [
-                        r[0]
-                        for r in conn.execute(
-                            f"SELECT DISTINCT panel_id FROM panel_services WHERE {' AND '.join(svc_where)}",
-                            svc_params,
-                        ).fetchall()
-                    ]
+                    for sr in conn.execute(
+                        f"SELECT panel_id, range_prefix FROM panel_services WHERE {' AND '.join(svc_where)} ORDER BY id ASC",
+                        svc_params,
+                    ).fetchall():
+                        pid = int(sr["panel_id"])
+                        if pid not in matched_rng_by_panel:
+                            matched_pids.append(pid)
+                            matched_rng_by_panel[pid] = str(sr["range_prefix"] or "")
                 seen_p = set()
                 for pid in matched_pids:
                     for p in all_on:
@@ -581,7 +583,8 @@ def allocate_number_for_user(
     needed = max(0, num_req - len(rows))
     if needed > 0 and candidate_panels:
         for panel in candidate_panels:
-            res = fetch_number_from_panel(panel, service=service, country=country, rng=rng, count=needed)
+            eff_rng = rng or matched_rng_by_panel.get(int(panel["id"]), "")
+            res = fetch_number_from_panel(panel, service=service, country=country, rng=eff_rng, count=needed)
             if res.get("ok"):
                 for item in res.get("numbers") or []:
                     fetched_inv_items.append({
@@ -589,7 +592,7 @@ def allocate_number_for_user(
                         "platform": service or item.get("platform") or panel.get("slvn_service") or "SMS",
                         "country": country or item.get("country") or panel.get("slvn_country") or "",
                         "country_iso": "",
-                        "range_prefix": rng or item.get("range_prefix") or item["phone_number"][:6],
+                        "range_prefix": eff_rng or item.get("range_prefix") or item["phone_number"][:6],
                         "phone_number": item["phone_number"],
                     })
                     if len(fetched_inv_items) >= needed:
