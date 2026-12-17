@@ -966,7 +966,7 @@ def fetch_number_from_panel(
         res = _http_get_json(raw_url, headers=post_headers, timeout=10, method="POST", body_bytes=json.dumps(post_body).encode("utf-8"), panel=panel_row)
         if res.get("ok"):
             extracted = _extract_numbers_from_response(res, num_col=num_col, num_idx=num_idx)
-        if not extracted and res.get("status") in (400, 404, 405, 422):
+        if not extracted and res.get("status") in (200, 400, 404, 405, 422):
             params = {"service": eff_service, "country": eff_country, "range": eff_range, "count": str(max(1, count))}
             get_url = _format_panel_url(raw_url, panel_row, params)
             res2 = _http_get_json(get_url, headers=headers, timeout=10, method="GET", panel=panel_row)
@@ -987,7 +987,7 @@ def fetch_number_from_panel(
         res = _http_get_json(url, headers=headers, timeout=10, method="GET", panel=panel_row)
         extracted = _extract_numbers_from_response(res, num_col=num_col, num_idx=num_idx) if res.get("ok") else []
 
-        if not extracted and res.get("status") in (400, 404, 405, 422):
+        if not extracted and res.get("status") in (200, 400, 404, 405, 422):
             post_headers = _build_panel_headers(panel_row, {"Content-Type": "application/json"})
             payload = json.dumps({
                 "service": eff_service,
@@ -1129,11 +1129,38 @@ def sync_panel_ranges(panel_row: Dict[str, Any]) -> Dict[str, Any]:
                             items.append({"service": sname, "country": str(rname), "range": str(rname)})
                 else:
                     items.append(sitem)
+        elif isinstance(data.get("services"), dict):
+            for sname, svals in data["services"].items():
+                if isinstance(svals, list):
+                    for rname in svals:
+                        if isinstance(rname, dict):
+                            items.append({
+                                "service": sname,
+                                "country": rname.get("country") or rname.get("countryName") or rname.get("name") or rname.get("range") or "Global",
+                                "range": rname.get("range") or rname.get("prefix") or rname.get("rangePrefix") or rname.get("tag") or rname.get("name") or sname,
+                                "iso": rname.get("iso") or rname.get("countryCode") or "",
+                            })
+                        else:
+                            items.append({"service": sname, "country": str(rname), "range": str(rname)})
         if not items:
             for k in ("ranges", "data", "items", "aaData", "records", "availableServices"):
                 if isinstance(data.get(k), list):
                     items = data[k]
                     break
+        if not items:
+            for k, v in data.items():
+                if k in ("ok", "success", "status", "message", "msg", "error", "raw") or not isinstance(v, list):
+                    continue
+                for rname in v:
+                    if isinstance(rname, dict):
+                        items.append({
+                            "service": rname.get("service") or k,
+                            "country": rname.get("country") or rname.get("countryName") or rname.get("name") or "Global",
+                            "range": rname.get("range") or rname.get("prefix") or rname.get("rangePrefix") or rname.get("tag") or str(k),
+                            "iso": rname.get("iso") or rname.get("countryCode") or "",
+                        })
+                    else:
+                        items.append({"service": k, "country": str(rname), "range": str(rname)})
 
     now = int(time.time())
     synced = 0
